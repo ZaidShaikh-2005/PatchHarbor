@@ -1,0 +1,20 @@
+[Unit]
+Description=PatchHarbor private coordinator
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=HARBOR_PROFILE=public
+WorkingDirectory=%h/PatchHarbor
+ExecStartPre=%h/PatchHarbor/.venv/bin/python -c "from harbor.policy import live_only; live_only()"
+ExecStart=%h/PatchHarbor/.venv/bin/python -m harbor --role cloud serve
+Restart=on-failure
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+MemoryMax=4G
+CPUQuota=150%
+
+[Install]
+WantedBy=default.target

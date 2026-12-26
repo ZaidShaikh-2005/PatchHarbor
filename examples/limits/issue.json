@@ -1,0 +1,10 @@
+{
+  "repo":"local/limits",
+  "number":4,
+  "title":"A value equal to the limit is allowed",
+  "body":"A limit is exceeded only above the cap. Expected: limits.over_limit(100, 100) == False",
+  "authorized":true,
+  "ai_permitted":true,
+  "guidelines":"Include tests for the boundary.",
+  "files":["limits.py","test_limits.py"]
+}

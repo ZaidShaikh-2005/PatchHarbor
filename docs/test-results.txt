@@ -1,0 +1,60 @@
+site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+test_auth_and_boundaries (tests.test_api.TestApi.test_auth_and_boundaries) ... ok
+test_draft_memory_and_approval (tests.test_api.TestApi.test_draft_memory_and_approval) ... ok
+test_seal (tests.test_api.TestApi.test_seal) ... ok
+test_worker_key_separation (tests.test_api.TestApi.test_worker_key_separation) ... ok
+test_identity (tests.test_api.TestControllerIdentity.test_identity) ... ok
+test_end_to_end_apps (tests.test_api.TestGithub.test_end_to_end_apps) ... ok
+test_notification_uncertain (tests.test_api.TestGithub.test_notification_uncertain) ... ok
+test_search_snapshot_feedback (tests.test_api.TestGithub.test_search_snapshot_feedback) ... ok
+test_simulated_publish_once (tests.test_api.TestGithub.test_simulated_publish_once) ... ok
+test_js_with_http (tests.test_api.TestUi.test_js_with_http) ... ok
+test_hybrid_failover (tests.test_core.TestHybrid.test_hybrid_failover) ... ok
+test_private_sync (tests.test_core.TestHybrid.test_private_sync) ... ok
+test_sync_revoke (tests.test_core.TestHybrid.test_sync_revoke) ... ok
+test_worker_roundtrip (tests.test_core.TestHybrid.test_worker_roundtrip) ... ok
+test_deadline (tests.test_core.TestIsolation.test_deadline) ... ok
+test_isolation (tests.test_core.TestIsolation.test_isolation) ... ok
+test_no_false_positive (tests.test_core.TestIsolation.test_no_false_positive) ... ok
+test_no_host_fallback (tests.test_core.TestIsolation.test_no_host_fallback) ... ok
+test_output_limit (tests.test_core.TestIsolation.test_output_limit) ... ok
+test_paths (tests.test_core.TestIsolation.test_paths) ... ok
+test_review (tests.test_core.TestIsolation.test_review) ... ok
+test_secret_and_prompt (tests.test_core.TestIsolation.test_secret_and_prompt) ... ok
+test_approval_replay_tamper (tests.test_core.TestQueue.test_approval_replay_tamper) ... ok
+test_backup_restore_safety (tests.test_core.TestQueue.test_backup_restore_safety) ... ok
+test_dedup_race (tests.test_core.TestQueue.test_dedup_race) ... ok
+test_pause_stop_emergency (tests.test_core.TestQueue.test_pause_stop_emergency) ... ok
+test_permission_lock (tests.test_core.TestQueue.test_permission_lock) ... ok
+test_quiet_hours_and_daily_limit (tests.test_core.TestQueue.test_quiet_hours_and_daily_limit) ... ok
+test_real_workflow (tests.test_core.TestQueue.test_real_workflow) ... ok
+test_resource_pause (tests.test_core.TestQueue.test_resource_pause) ... ok
+test_restart_and_stale_lease (tests.test_core.TestQueue.test_restart_and_stale_lease) ... ok
+test_revision (tests.test_core.TestQueue.test_revision) ... ok
+test_ai_adapters_cache (tests.test_core.TestResearch.test_ai_adapters_cache) ... ok
+test_discovery_filters (tests.test_core.TestResearch.test_discovery_filters) ... ok
+test_model_uses_reviewer (tests.test_core.TestResearch.test_model_uses_reviewer) ... ok
+test_notification_dedup (tests.test_core.TestResearch.test_notification_dedup) ... ok
+test_personalized_ranking (tests.test_core.TestResearch.test_personalized_ranking) ... ok
+test_private_provider_denied (tests.test_core.TestResearch.test_private_provider_denied) ... ok
+test_strategy (tests.test_core.TestResearch.test_strategy) ... ok
+test_agent_without_browser (tests.test_extra.TestExtras.test_agent_without_browser) ... ok
+test_asset_integrity (tests.test_extra.TestExtras.test_asset_integrity) ... ok
+test_configuration_templates (tests.test_extra.TestExtras.test_configuration_templates) ... ok
+test_docker_constraints (tests.test_extra.TestExtras.test_docker_constraints) ... ok
+test_embedding_ranking (tests.test_extra.TestExtras.test_embedding_ranking) ... ok
+test_git_patch_apply (tests.test_extra.TestExtras.test_git_patch_apply) ... ok
+test_manifest_escapes (tests.test_extra.TestExtras.test_manifest_escapes) ... ok
+test_model_rejection (tests.test_extra.TestExtras.test_model_rejection) ... ok
+test_private_example (tests.test_extra.TestExtras.test_private_example) ... ok
+test_recovery_after_process_exit (tests.test_extra.TestExtras.test_recovery_after_process_exit) ... ok
+test_reviewer_disagreement_blocks_action (tests.test_extra.TestExtras.test_reviewer_disagreement_blocks_action) ... ok
+test_background_without_client_and_restart (tests.test_process.TestProcess.test_background_without_client_and_restart) ... ok
+test_cloud_http_and_hybrid_failover (tests.test_process.TestProcess.test_cloud_http_and_hybrid_failover) ... ok
+test_live_profile_read_only (tests.test_process.TestProcess.test_live_profile_read_only) ... ok
+
+----------------------------------------------------------------------
+Ran 53 tests in 33.603s
+
+OK

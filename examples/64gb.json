@@ -1,0 +1,9 @@
+{
+  "large": "qwen2.5-coder:32b",
+  "small": "qwen2.5-coder:1.5b",
+  "context": 32768,
+  "test_mb": 1024,
+  "max_tokens": 2400,
+  "ram_percent": 88,
+  "cpu_percent": 90
+}

@@ -1,2 +1,70 @@
 # PatchHarbor
-Local-first GitHub issue discovery, isolated regression tests and human-reviewed patches | v0.2.0-rc.1
+
+**Find a small bug. Reproduce it. Review the evidence.**
+
+PatchHarbor is a self-hosted workbench for open-source contributors. It scans GitHub, ranks opportunities, records test results and keeps suggested changes in a private queue. It can run offline with a synthetic repository, or use a local coding model for a real workspace.
+
+**v0.2.0-rc.1** · Python 3.11+ · MIT · Read-only GitHub access
+
+![PatchHarbor dashboard with a sample contribution, a review queue and test results](docs/media/desk.png)
+
+## What you can do
+
+- Explore unassigned issues and inspect contribution policies. Incomplete checks remain manual.
+- Run small Python unittest projects in a restricted sandbox. Compare a failing regression with the patched result.
+- Inspect the code, review verdict, logs and Git patch. A model disagreement keeps the job blocked.
+- Run work in the background, retain progress across process restarts and optionally route eligible public jobs to another worker.
+- Review profile recommendations, changes in sampled project stars and private draft announcements. Every draft identifies the project owner.
+
+This release has **no live write path**. It does not post, star, follow, create pull requests or change your repositories. GitHub discovery and GitHub authentication are separate. Public mode works without an account token.
+
+## Start with an offline example
+
+Use a disposable development environment. Install Python 3.11 or newer and Git. For tests, use a Linux host with bubblewrap, libseccomp, system Python and user namespaces, or a working Docker Linux engine with a trusted local python:3.12-slim image. Review each dependency before installing.
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m harbor doctor
+python -m harbor demo review.patch
+```
+
+The demo creates a temporary repository. It uses a literal input example to find an off-by-one comparison, checks the regression, generates a local commit and writes a patch. It requires no model. Run it with a new output filename.
+
+For a sandbox dashboard, run `python -m harbor serve`. Get the key from `python -m harbor key` in a private terminal and open [the local dashboard](http://127.0.0.1:8765). The screenshots show only synthetic data.
+
+## Read public GitHub data
+
+In a separate terminal with the virtual environment active, select the live profile. Set your own username in the shell variable GITHUB_USER first. The live database is separate from the demo.
+
+```sh
+export HARBOR_PROFILE=public
+python -m harbor initialize "$GITHUB_USER"
+python -m harbor key
+python -m harbor serve
+```
+
+Choose **Start agent** in the dashboard. The default workflow scans at roughly daily intervals, with two repair admissions per day and quiet hours from 23:00 to 07:00 by the coordinator clock. Public reads are sampled and subject to GitHub quotas. The scheduler works only while the host is awake and its controller process is running.
+
+On x64 Linux or Windows, the optional `python -m harbor model` command verifies a pinned llama.cpp CPU build and Qwen2.5-Coder 1.5B GGUF download. Budget about 2 GB of free disk. Restart the server after provisioning. Model downloads are separate from this source distribution. Consult the [model card](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF) and [runtime project](https://github.com/ggml-org/llama.cpp) for their terms. No paid API is needed. Hardware, internet and optional hosting have their own costs.
+
+## Windows preview
+
+Extract the package to a permanent user directory. Read [the Windows guide](docs/WINDOWS.md), then run **Setup-Windows.cmd**. The setup uses an existing Python installation, Git and an optional Docker Linux backend. It starts a private local controller and can work in discovery-only mode. Windows execution, login recovery and Docker validation remain pending. Startup registration is separate and optional.
+
+<img src="docs/media/mobile.png" width="290" alt="Mobile dashboard showing a synthetic review queue">
+
+## Scope and evidence
+
+Automatic repair covers bounded Python projects with standard-library unittest suites. Other languages can appear as manual opportunities. Model accuracy varies. In the local 1.5B evaluation, two correct comparison edits passed tests and were rejected by the reviewer. Both remained blocked. The project has no success-rate guarantee.
+
+| Guide | Contents |
+| --- | --- |
+| [Verification](docs/VERIFICATION.md) | What ran, tested limits and reproducible checks |
+| [Architecture](docs/DESIGN.md) | Logical agents, evidence and design choices |
+| [Operation](docs/OPERATIONS.md) | CLI, authentication, hardware and worker coordination |
+| [Security](SECURITY.md) | Trust boundaries, recovery and review conditions |
+| [Contributing](CONTRIBUTING.md) | Test setup and changes |
+
+PatchHarbor is an experimental release. Use a disposable environment for untrusted inputs. Keep keys, backups and personal reports private.

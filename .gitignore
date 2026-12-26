@@ -1,0 +1,17 @@
+.venv/
+*.env
+*.sqlite*
+__pycache__/
+*.py[cod]
+.state/
+*.pem
+*.key
+*.bundle
+*.patch
+
+owner.txt
+*.gguf
+*.dpapi
+*.log
+*.sqlite-*
+*.zip

@@ -1,0 +1,16 @@
+[Unit]
+Description=PatchHarbor local worker over an owner-managed loopback tunnel
+After=network-online.target
+
+[Service]
+Environment=HARBOR_PROFILE=public
+WorkingDirectory=%h/PatchHarbor
+ExecStartPre=%h/PatchHarbor/.venv/bin/python -c "from harbor.policy import live_only; live_only()"
+ExecStart=%h/PatchHarbor/.venv/bin/python -m harbor --home %h/.patchharbor-worker --role local --name workstation --key-file %h/.config/patchharbor/local.key worker
+Restart=always
+RestartSec=30
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
