@@ -11,20 +11,20 @@
 5. In **Review**, select a unified text patch up to 2 MB or paste a diff. The browser highlights added and removed lines. Review is a viewer. It cannot run code, apply a patch or publish a pull request.
 6. In **Growth**, enter a public GitHub username and select **Check profile** to see profile counts and up to 30 recently updated public repositories.
 
-## Personal dashboard and AI fixes
+## Personal dashboard and fix modes
 
 Use **Sign in** to open [My workspace](https://patchharbor-zaid.fancythistle128.chatgpt.site/#dashboard). GitHub login requires the operator to register the GitHub App. ChatGPT sign-in, when provided by the host, creates a separate notebook for synced bookmarks. Guest bookmarks stay on this device and are never imported automatically.
 
 1. Choose **Login with GitHub**. Review the application and authorize your account. Only select a specific public repository or fork when granting write permissions.
-2. Select **Connect OpenRouter**. Review the provider consent screen. The agent requests `openrouter/free` using your session. Model availability and quotas vary.
-3. Paste the URL of an open, unassigned public issue or open an issue in **Discover** and choose **AI fix**. For better results specify a small source file such as `src/utils.py`.
-4. Check the contribution rules. Generate a fix only if you agree to send the public issue and selected files to OpenRouter and its model provider. Inspect the proposed file and test it yourself. Generation makes no GitHub changes.
+2. Paste the URL of an open, unassigned public issue or open it in **Discover** and select **Prepare fix**.
+3. Choose **Basic Free** for a single documentation correction. No model account or API key is required. An issue such as `Replace "teh" with "the" in README.md` or one quoted known spelling mistake can generate a patch if the original wording appears exactly once. Select the exact file path if necessary. Basic mode supports small Markdown, RST and text files and declines ambiguous, repeated or unsafe matches.
+4. For model-assisted changes, choose **Advanced AI** and **Connect OpenRouter**. Review the provider consent screen. The agent uses `openrouter/free` with your session and subject to free-model quotas. Check contribution rules and consent to the public-context transfer only for Advanced AI. Inspect the proposed file and test it yourself. Generation makes no GitHub changes.
 5. For an outside project, use your own existing public fork with the original name. For a personal project, use your own public repository. Install the GitHub App on the selected destination. Check the proposed target, branch, commit title and PR text. Check the review box and use **Approve & submit PR** only when ready to publish.
 6. Open the resulting GitHub link. If permissions or status are uncertain, inspect your branch and the GitHub PR list before trying anything else. Approved submissions use fresh branches. No merge is attempted.
 
 ## Hinglish
 
-**Discover** mein language aur label chuno, phir **Run scan** dabao. Issue ka title kholkar details padho. Bookmark se issue **Saved** mein rahega. **Review** mein apni patch file dekh sakte ho. **Growth** mein GitHub username daalo. **Dashboard** se GitHub aur OpenRouter connect karo. **AI fix** se proposed code dekho aur khud test karo. **Approve & submit PR** dabane par public PR ban sakta hai. Windows ke liye **Setup & FAQ** kholo.
+**Discover** mein language aur label chuno, phir **Run scan** dabao. Issue ka title kholkar details padho. Bookmark se issue **Saved** mein rahega. **Review** mein apni patch file dekh sakte ho. **Growth** mein GitHub username daalo. **Dashboard** se GitHub login karo. **Basic Free** mein API key ke bina clear documentation typo fix kar sakte ho. Advanced AI ke liye OpenRouter connect karo. Fix ka diff dekho aur khud test karo. **Approve & submit PR** dabane par public PR ban sakta hai. Windows ke liye **Setup & FAQ** kholo.
 
 ## Privacy and local use
 

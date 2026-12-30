@@ -24,7 +24,8 @@ async function visit(who,path,body,headers={}){
 }
 const a='a'.repeat(40),b='b'.repeat(40),owner={id:17,login:'alice'},repo={id:44,full_name:'alice/demo',owner,private:false,default_branch:'main',permissions:{push:true}};
 const issue={number:15,state:'open',title:'Fix typo in greeting',body:'Correct the welcome heading in README.md',updated_at:'2026-01-01',assignees:[]};
-let posts=[],nextUser=owner,problem=false,malformed=false,changed=false;
+let posts=[],nextUser=owner,problem=false,malformed=false,changed=false,modelCalls=0,doc='Wlcome\n';
+const inst={account:owner,app_slug:'patchharbor-sample',id:12,permissions:{contents:'write',pull_requests:'write'}};
 const gh='https://api.github.com',base='/repos/alice/demo';
 globalThis.fetch=async(input,opts={})=>{
  const u=new URL(input),path=u.pathname,body=opts.body?JSON.parse(opts.body):null;
@@ -34,11 +35,15 @@ globalThis.fetch=async(input,opts={})=>{
  }
  if(u.host==='openrouter.ai'){
   if(path==='/api/v1/auth/keys')return ok({key:'example-ai-only'});
-  assert.equal(body.model,'openrouter/free');assert(!opts.body.includes('test-alice'));assert(!opts.body.includes('private note'));
+  modelCalls++;assert.equal(body.model,'openrouter/free');assert(!opts.body.includes('test-alice'));assert(!opts.body.includes('private note'));
   return ok({choices:[{message:{content:JSON.stringify({path:malformed?'other.md':'README.md',before:'Wlcome',after:'Welcome',summary:'Fix a typo.'})}}]});
  }
  assert.equal(u.origin,gh);
- if(path==='/app-manifests/registration/conversions')return ok({owner,url:site,client_id:'example',client_secret:'only-in-test',slug:'patchharbor-sample'});
+ if(path==='/app-manifests/wronguser/conversions')return ok({owner:{id:19},external_url:site,client_id:'example',client_secret:'only-in-test',slug:'patchharbor-sample'});
+ if(path==='/app-manifests/wrongsite/conversions')return ok({owner,external_url:'https://other.invalid/',url:site,client_id:'example',client_secret:'only-in-test',slug:'patchharbor-sample'});
+ if(path==='/app-manifests/registration/conversions')return ok({owner,external_url:site+'/',client_id:'example',client_secret:'only-in-test',slug:'patchharbor-sample'});
+ if(path==='/user/installations')return ok({total_count:1,installations:[inst]});
+ if(path==='/user/installations/12/repositories')return ok({total_count:3,repositories:[repo,{...repo,private:true,full_name:'alice/private'},{...repo,owner:{id:123},full_name:'other/demo'}]});
  if(path==='/user')return ok(opts.headers.Authorization==='Bearer test-bob'?{id:91,login:'bob'}:owner);
  if(opts.method==='POST'){
   posts.push({path,body});
@@ -50,8 +55,8 @@ globalThis.fetch=async(input,opts={})=>{
  if(path===base)return ok(repo);
  if(path===base+'/issues/15')return ok(issue);
  if(path===base+'/git/ref/heads/main')return ok({object:{sha:changed?b:a}});
- if(path===base+'/git/trees/'+a)return ok({tree:[{type:'blob',mode:'100644',path:'README.md',size:7}]});
- if(path===base+'/contents/README.md')return ok({type:'file',size:7,content:btoa('Wlcome\n'),encoding:'base64',sha:b});
+ if(path===base+'/git/trees/'+a)return ok({tree:[{type:'blob',mode:'100644',path:'README.md',size:Buffer.byteLength(doc)}]});
+ if(path===base+'/contents/README.md')return ok({type:'file',size:Buffer.byteLength(doc),content:Buffer.from(doc).toString('base64'),encoding:'base64',sha:b});
  if(path===base+'/git/commits/'+a)return ok({tree:{sha:a}});
  if(path===base+'/pulls')return ok([]);
  throw Error('Unexpected request');
@@ -67,6 +72,15 @@ async function connect(who,provider,callback){
 }
 let alice,bob,p;
 const input={repo:'alice/demo',number:15,confirm:true};
+test('reject mismatched app owner or external_url before saving OAuth configuration',async()=>{
+ for(const code of ['wronguser','wrongsite']){
+  const html=await (await visit('owner','/setup/github')).text();
+  const state=html.match(/new\?state=([\w-]+)/)[1];
+  const r=await visit('owner','/auth/registered?code='+code+'&state='+state);
+  assert((await r.text()).includes('Only the verified GitHub owner'));
+  assert.equal((await get('anon','/api/me')).ready,false);
+ }
+});
 test('anonymous boundary, verified owner manifest and separate OAuth states',async()=>{
  assert.equal((await visit('anon','/api/dashboard')).status,401);
  const register=await (await visit('owner','/setup/github')).text();
@@ -82,6 +96,17 @@ test('anonymous boundary, verified owner manifest and separate OAuth states',asy
  await connect('bob','github','authorized');
  bob=(await get('bob','/api/me')).user;
  assert.notEqual(alice.account,bob.account);assert(!bob.ai);
+});
+test('verify only the signed-in owner’s public repo with both write permissions',async()=>{
+ assert.equal((await visit('anonymous','/api/access')).status,401);
+ assert.deepEqual((await get('alice','/api/access')).repos,['alice/demo']);
+ assert.deepEqual((await get('bob','/api/access')).repos,[]);
+ inst.permissions.contents='read';
+ assert.deepEqual((await get('alice','/api/access')).repos,[]);
+ inst.permissions.contents='write';
+ inst.suspended_at='today';
+ assert.deepEqual((await get('alice','/api/access')).repos,[]);
+ inst.suspended_at=null;
 });
 test('CSRF, account binding and private cloud notes',async()=>{
  const note={...input,title:'Greeting',note:'private note',account:alice.account};
@@ -144,4 +169,62 @@ test('rejected manifest replacement and unconnected AI do not generate work',asy
  const resp=await visit('bob','/api/generate',{...input,account:bob.account});
  assert.equal(resp.status,403);
  assert.equal((await get('bob','/api/dashboard')).fixes.length,0);
+});
+
+test('live access revoked after review prevents writes before the first Git object', async()=>{
+ const user='recheck';
+ nextUser=owner;
+ await connect(user,'github','authorized');await connect(user,'ai','model');
+ const {account}=(await get(user,'/api/me')).user;
+ const f=await (await visit(user,'/api/generate',{...input,account})).json();
+ const original=posts.length;
+ inst.permissions.pull_requests='read';
+ try{
+  const r=await visit(user,'/api/submit',{id:f.id,approval:f.approval,confirm:true,account,target:repo.full_name});
+  assert.equal(r.status,403);
+  assert.match((await r.json()).error,/pull request access/);
+  assert.equal(posts.length,original);
+ }finally{inst.permissions.pull_requests='write'}
+});
+
+test('Basic Free prepares an exact documentation diff without OpenRouter and isolates proposals',async()=>{
+ const methods=['Replace "Wlcome" with "Welcome" in README.md','Correct typo "Wlcome" in README.md'];
+ const count=modelCalls,original=posts.length;
+ nextUser=owner;await connect('basic','github','authorized');
+ const u=(await get('basic','/api/me')).user;assert.equal(u.ai,false);
+ const send=(extra={})=>visit('basic','/api/generate',{...input,mode:'basic',account:u.account,...extra});
+ for(const body of methods){
+  issue.body=body;
+  const res=await send();assert.equal(res.status,200);
+  const fix=await res.json();assert.equal(fix.mode,'basic');assert.equal(fix.content,'Welcome\n');
+  assert(fix.diff.includes('-Wlcome'));assert(fix.diff.includes('+Welcome'));
+  assert(fix.body.includes('Rules-based documentation correction'));
+  assert(fix.created>0);assert.equal((await visit('bob','/api/fix/'+fix.id)).status,404);
+  assert.equal((await visit('basic','/api/submit',{...input,account:u.account,id:fix.id,approval:fix.approval,confirm:false,target:repo.full_name})).status,403);
+ }
+ assert.equal(modelCalls,count);assert.equal(posts.length,original);
+ const rows=(await get('basic','/api/dashboard')).fixes;assert(rows.some(f=>f.mode==='basic'));
+ assert.equal((await send({mode:'ai'})).status,403);
+});
+test('Basic Free declines uncertain, duplicate, code, markup, forbidden and stale corrections',async()=>{
+ nextUser=owner;await connect('basic-reject','github','authorized');
+ const u=(await get('basic-reject','/api/me')).user;
+ const count=modelCalls,original=posts.length;
+ d.exec("DELETE FROM ph_limit WHERE action='generate'");
+ const send=(extra={})=>visit('basic-reject','/api/generate',{...input,mode:'basic',account:u.account,...extra});
+ issue.body='Improve the documentation in README.md';assert.equal((await send()).status,422);
+ issue.body='Replace "Wlcome" with "Welcome" in README.md. Replace "Hello" with "Hi".';assert.equal((await send()).status,422);
+ issue.body='Replace "Wlcome" with "Welcome" in README.md';
+ doc='Wlcome Wlcome\n';assert.equal((await send()).status,422);
+ doc='[Wlcome](https://example.invalid)\n';assert.equal((await send()).status,422);
+ doc='~~~\nWlcome\n~~~\n';assert.equal((await send()).status,422);
+ doc='xWlcome\n';assert.equal((await send()).status,422);
+ doc='Wlcome\n';assert.equal((await send({path:'main.py'})).status,422);
+ assert.equal((await send({confirm:false})).status,403);
+ issue.body='Do not use AI. Replace "Wlcome" with "Welcome" in README.md';assert.equal((await send()).status,422);
+ issue.body='Replace "Wlcome" with "Welcome" in README.md';
+ const fix=await (await send()).json();assert.equal(fix.mode,'basic');
+ changed=true;
+ assert.equal((await visit('basic-reject','/api/submit',{id:fix.id,approval:fix.approval,confirm:true,account:u.account,target:repo.full_name})).status,409);
+ changed=false;assert.equal(posts.length,original);assert.equal(modelCalls,count);
 });

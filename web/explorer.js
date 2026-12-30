@@ -50,7 +50,7 @@ function showGuide(){
   <h3>${tr('Find your first issue','Pehla issue dhoondo')}</h3>
   <ol><li>${tr('In Discover, choose a language and label. Leave the repository blank to search across GitHub.','Discover mein language aur label chuno. Sabhi repos ke liye repository box khaali rakho.')}</li>
   <li>${tr('Run scan checks public, unassigned issues. Open a title to read the report and check the project rules on GitHub.','Run scan dabao. Kisi issue ka title kholo aur GitHub par project ke rules check karo.')}</li>
-  <li>${tr('Bookmarks sync to your cloud account while signed in. Guest bookmarks stay on this device. In Dashboard, connect GitHub and OpenRouter. Open an issue and choose AI fix. Review the proposal before approving a public pull request.','Login ke baad bookmarks cloud mein save hote hain. Dashboard mein GitHub aur OpenRouter connect karo. Issue kholkar AI fix dabao. Public PR approve karne se pehle diff padho.')}</li></ol>
+  <li>${tr('Bookmarks sync to your cloud account while signed in. Guest bookmarks stay on this device. In Dashboard, sign in with GitHub. Open an issue and choose Basic Free or Advanced AI (OpenRouter). Review the proposal before approving a public pull request.','Login ke baad bookmarks cloud mein save hote hain. Dashboard mein GitHub login karo. Issue kholkar Basic Free ya Advanced AI (OpenRouter) chuno. Public PR approve karne se pehle diff padho.')}</li></ol>
   <h3>${tr('Run the private agent on Windows','Windows par private agent chalao')}</h3>
   <p>${tr('Install Git and Python 3.12. Extract the ZIP, run Setup-Windows.cmd and enter your GitHub username. Setup downloads a local model. Keep about 2 GB free.','Git aur Python 3.12 install karo. ZIP extract karke Setup-Windows.cmd chalao aur GitHub username daalo. Model download ke liye lagbhag 2 GB khaali rakho.')}</p>
   <p>${tr('Paste the key only at http://127.0.0.1:8765 on your PC. Start the agent if stopped. Use Discovery, Tasks and Approvals there. Linux containers and a local python:3.12-slim image are required for isolated Windows tests.','Key sirf apne PC par http://127.0.0.1:8765 mein paste karo. Ruka ho toh Start agent dabao. Discovery, Tasks aur Approvals wahin milenge. Tests ke liye Docker Linux aur local python:3.12-slim image chahiye.')}</p>
@@ -85,6 +85,7 @@ function render(){
   $('#privacy').textContent=account?tr('Bookmarks and notes sync to your cloud account.','Bookmarks aur notes cloud mein sync hote hain.'):tr('Notes and bookmarks stay in this browser.','Notes aur bookmarks isi browser mein rahenge.');
   accountHeader();
   $('#workspace').innerHTML=page==='dashboard'?dashboard():page==='growth'?growth():page==='review'?review():explorer();
+  if(page==='dashboard'&&account?.github)checkRepoAccess();
   if(page==='discover'||page==='saved')list();
   if(page==='review'&&patchText)showPatch();
 }
@@ -178,7 +179,7 @@ async function detail(i){
  <p>${tr('Check the latest discussion and contribution rules before starting.','Shuru karne se pehle latest discussion aur contribution rules dekho.')}</p>
  <pre id="issueText"></pre>
  <label class="field">${account?tr('Personal note · cloud','Apna note · cloud'):tr('Personal note · this browser','Apna note · browser')}<textarea id="note" maxlength="4000" placeholder="${tr('Reproduction steps, ideas or questions…','Steps ya ideas likho…')}">${esc(note)}</textarea></label>
- <div class="row"><button class="primary" data-action="note">${icon('saved')}${tr('Save issue & note','Issue aur note save karo')}</button>${external(url(i),'Open on GitHub','btn')}<button data-cloud="solve">${icon('review')} ${tr('AI fix','AI fix banao')}</button></div>`);
+ <div class="row"><button class="primary" data-action="note">${icon('saved')}${tr('Save issue & note','Issue aur note save karo')}</button>${external(url(i),'Open on GitHub','btn')}<button data-cloud="solve">${icon('review')} ${tr('Prepare fix','Fix taiyaar karo')}</button></div>`);
  const id=dialogId;
  let body=i.body;
  if(body===undefined){
