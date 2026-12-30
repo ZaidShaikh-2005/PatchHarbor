@@ -24,6 +24,7 @@ async function visit(who,path,body,headers={}){
 }
 const a='a'.repeat(40),b='b'.repeat(40),owner={id:17,login:'alice'},repo={id:44,full_name:'alice/demo',owner,private:false,default_branch:'main',permissions:{push:true}};
 const issue={number:15,state:'open',title:'Fix typo in greeting',body:'Correct the welcome heading in README.md',updated_at:'2026-01-01',assignees:[]};
+let searchCalls=[],searchEnabled=false;
 let posts=[],nextUser=owner,problem=false,malformed=false,changed=false,modelCalls=0,doc='Wlcome\n';
 const inst={account:owner,app_slug:'patchharbor-sample',id:12,permissions:{contents:'write',pull_requests:'write'}};
 const gh='https://api.github.com',base='/repos/alice/demo';
@@ -53,7 +54,8 @@ globalThis.fetch=async(input,opts={})=>{
   if(path===base+'/pulls')return problem?ok({}):ok({number:32});
  }
  if(path===base)return ok(repo);
- if(path===base+'/issues/15')return ok(issue);
+ if(path==='/search/issues'&&searchEnabled){searchCalls.push(u.searchParams.get('q'));return ok({items:[{...issue,repository_url:gh+base}]})}
+ if(path===base+'/issues/'+issue.number)return ok(issue);
  if(path===base+'/git/ref/heads/main')return ok({object:{sha:changed?b:a}});
  if(path===base+'/git/trees/'+a)return ok({tree:[{type:'blob',mode:'100644',path:'README.md',size:Buffer.byteLength(doc)}]});
  if(path===base+'/contents/README.md')return ok({type:'file',size:Buffer.byteLength(doc),content:Buffer.from(doc).toString('base64'),encoding:'base64',sha:b});
@@ -227,4 +229,53 @@ test('Basic Free declines uncertain, duplicate, code, markup, forbidden and stal
  changed=true;
  assert.equal((await visit('basic-reject','/api/submit',{id:fix.id,approval:fix.approval,confirm:true,account:u.account,target:repo.full_name})).status,409);
  changed=false;assert.equal(posts.length,original);assert.equal(modelCalls,count);
+});
+
+test('Autopilot discovers an invited issue, builds a free proposal, and never writes GitHub',async()=>{
+ searchEnabled=true;
+ issue.number=16;issue.labels=[{name:'good first issue'}];
+ issue.title='Fix typo in README.md';issue.body='Replace "Wlcome" with "Welcome" in README.md';
+ const writes=posts.length,models=modelCalls,send=(extra={})=>visit('bob','/api/autoscan',{account:bob.account,mode:'basic',...extra});
+ d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+ assert.equal((await visit('anon','/api/autoscan',{mode:'basic'})).status,401);
+ assert.equal((await send({account:alice.account})).status,409);
+ assert.equal((await send({mode:'ai',aiConsent:true})).status,403);
+ const res=await send();assert.equal(res.status,200);
+ const created=await res.json();assert.equal(created.status,'ready');assert.equal(created.created,1);
+ assert(searchCalls.some(q=>q.includes('is:public')&&q.includes('-linked:pr')&&q.includes('label:')));
+ const fix=await get('bob','/api/fix/'+created.id);
+ assert.equal(fix.auto,true);assert.equal(fix.mode,'basic');assert.equal(fix.content,'Welcome\n');
+ assert.equal((await visit('basic','/api/fix/'+created.id)).status,404);
+ assert.equal((await visit('bob','/api/submit',{account:bob.account,id:created.id,approval:fix.approval,confirm:false,target:'bob/demo'})).status,403);
+ assert.equal((await (await send()).json()).status,'cooldown');
+ assert.equal((await visit('bob','/api/discard',{account:bob.account,id:created.id})).status,200);
+ assert.equal((await visit('bob','/api/fix/'+created.id)).status,404);
+ d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+ assert.equal((await (await send()).json()).status,'no-match');
+ assert.equal(posts.length,writes);assert.equal(modelCalls,models);
+});
+test('Autopilot advanced mode requires consent, uses free AI for a relevant issue and still queues only',async()=>{
+ await connect('bob','ai','model');bob=(await get('bob','/api/me')).user;
+ issue.number=17;issue.title='Improve README.md greeting';issue.body='The README.md welcome heading is incorrect and needs a corrected greeting for new users.';
+ const writes=posts.length,models=modelCalls,send=(extra={})=>visit('bob','/api/autoscan',{account:bob.account,mode:'ai',...extra});
+ d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+ assert.equal((await send()).status,403);
+ const r=await send({aiConsent:true});assert.equal(r.status,200);
+ const result=await r.json();assert.equal(result.status,'ready');
+ assert.equal((await get('bob','/api/fix/'+result.id)).mode,'ai');
+ assert.equal(posts.length,writes);assert.equal(modelCalls,models+1);
+ issue.number=18;issue.body='No automated contributions. Please improve README.md greeting for first-time users.';
+ d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+ assert.equal((await (await send({aiConsent:true})).json()).status,'no-match');
+ assert.equal(modelCalls,models+1);assert.equal(posts.length,writes);
+});
+
+test('Autopilot can infer one known typo in a named README without a quoted replacement',async()=>{
+ issue.number=19;issue.title='Fix typo in README';issue.body='Please correct the typo in the readme.';
+ d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+ const models=modelCalls,writes=posts.length;
+ const r=await visit('bob','/api/autoscan',{mode:'basic',account:bob.account});assert.equal(r.status,200);
+ const result=await r.json();assert.equal(result.status,'ready');
+ const fix=await get('bob','/api/fix/'+result.id);assert.equal(fix.content,'Welcome\n');
+ assert.match(fix.summary,/known spelling mistake/);assert.equal(modelCalls,models);assert.equal(posts.length,writes);
 });

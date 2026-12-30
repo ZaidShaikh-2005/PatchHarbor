@@ -4,7 +4,7 @@ let account=null,configured=false,serverLive=false,fixes=[],loadError='',cloudBu
 async function cloud(path,payload){
  const r=await fetch('/api/'+path,{method:payload?'POST':'GET',cache:'no-store',credentials:'same-origin',
   headers:payload?{'Content-Type':'application/json','X-PatchHarbor':'1'}:{},
-  body:payload?JSON.stringify({...payload,account:account?.account}):undefined,signal:AbortSignal.timeout(path==='generate'?110000:path==='submit'?60000:12000)});
+  body:payload?JSON.stringify({...payload,account:account?.account}):undefined,signal:AbortSignal.timeout(['generate','autoscan'].includes(path)?160000:path==='submit'?60000:12000)});
  const j=await r.json();
  if(!r.ok)throw Error(j.error||'Request failed');
  return j;
@@ -56,6 +56,69 @@ function repoStatus(){
   (!hasRepos||status==='partial'?'<p>'+hint+'</p>':'')+
   external(manage||account.install,manage?tr('Manage repositories','Repo access dekho'):'Choose repositories','btn');
 }
+// Autopilot runs when the signed-in workspace is open; each scan is bounded server-side.
+let autoBusy=false,autoState='waiting',autoLast=0,autoError='',autoTimer=null;
+const autoPref=k=>'ph-auto-'+account?.account+'-'+k;
+function preference(k,defaultValue){try{return localStorage.getItem(autoPref(k))??defaultValue}catch{return defaultValue}}
+function setPreference(k,v){try{localStorage.setItem(autoPref(k),v)}catch{}}
+function autoEnabled(){return preference('enabled','yes')==='yes'}
+function autoMode(){return account?.ai&&preference('mode','basic')==='ai'?'ai':'basic'}
+function pendingFixes(){return fixes.filter(f=>f.stage==='review'&&Date.now()/1000-f.created<86400)}
+function autoStatusText(){
+ if(!autoEnabled())return tr('Paused. Your existing proposals are saved.','Pause hai. Purane fixes saved hain.');
+ if(autoBusy)return tr('Searching GitHub and preparing a safe patch…','GitHub issues dhoondh kar fix ban raha hai…');
+ if(autoState==='ready')return tr('New proposal ready for your approval.','Naya fix approval ke liye ready hai.');
+ if(autoState==='cooldown')return tr('Recently scanned. Next scan runs automatically.','Abhi scan hua tha. Agla scan automatically hoga.');
+ if(autoState==='queue-full')return tr('Review your current queue before scanning again.','Pehle queue ke fixes review karo.');
+ if(autoState==='no-match')return tr('No reliable match this scan. Will search again automatically.','Is scan mein safe fix nahi mila. Dobara automatically dhoondhega.');
+ if(autoError)return autoError;
+ return tr('Ready to search automatically.','Automatically dhoondhne ke liye ready.');
+}
+function autoPanel(){
+ const active=autoEnabled(),n=pendingFixes().length;
+ return `<div class="line"><h2>${tr('Autopilot','Auto agent')}</h2><span class="chip ${active?'easy':''}">${active?tr('ON','ON'):tr('Paused','Paused')}</span></div>
+ <p>${tr('Finds public issues, prepares changes and saves them for your approval. It never opens a PR automatically.','Khud public issues dhoondhta hai, fixes banata hai aur approval ke liye save karta hai. Khud PR nahi bhejta.')}</p>
+ <div class="auto-metrics"><div><strong>${n}</strong><span>${tr('Awaiting approval','Approval pending')}</span></div><div><strong>${esc(autoMode()==='ai'?'AI + Basic':'Basic Free')}</strong><span>${tr('Fix mode','Fix mode')}</span></div></div>
+ <div class="auto-status" role="status"><i class="${autoBusy?'scanning':''}"></i><span>${esc(autoStatusText())}</span></div>
+ <label class="field">${tr('Automatic mode','Auto mode')}<select id="autoMode"><option value="basic" ${autoMode()==='basic'?'selected':''}>Basic Free · ₹0</option><option value="ai" ${autoMode()==='ai'?'selected':''} ${account.ai?'':'disabled'}>Basic + Advanced AI · Free models</option></select></label>
+ <p class="small">${account.ai?tr('AI mode sends selected public issue and file context to OpenRouter. Only enable if you agree.','AI mode public issue aur file context OpenRouter ko bhejta hai. Agree ho tab enable karo.'):tr('For code, tests, accessibility and other complex fixes, connect OpenRouter in the sidebar.','Code, tests, accessibility aur complex fixes ke liye sidebar mein OpenRouter connect karo.')}</p>
+ <div class="cloud-actions"><button data-cloud="auto-toggle" class="${active?'':'primary'}">${active?tr('Pause','Pause'):tr('Resume autopilot','Auto start karo')}</button><button data-cloud="auto-now" ${autoBusy||!active?'disabled':''}>${tr('Search now','Abhi dhoondo')}</button></div>
+ <p class="small">${tr('Scans every 10 minutes while this dashboard is active, prioritizing your approved repos. Up to five pending proposals. Other repositories may require a fork and access before PR submission.','Dashboard active ho toh har 10 minute scan. Pehle approved repos. Max 5 pending fixes. Doosre repos ke PR ke liye fork aur access chahiye ho sakta hai.')} ${autoLast?tr('Last scan: ','Last scan: ')+esc(new Date(autoLast).toLocaleTimeString()):''}</p>`;
+}
+function queuePanel(){
+ const pending=pendingFixes(),others=fixes.filter(f=>!pending.includes(f));
+ const cards=rows=>rows.map(f=>`<div class="cloud-job"><div><p>${esc(f.ticket)} · ${stamp(f.created*1000)}</p><h3>${esc(f.title)}</h3><span class="chip easy">${pending.includes(f)?tr('Approval pending','Approval pending'):esc(f.stage==='review'?'expired':f.stage)}</span> <span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'}</span> <span class="chip">${f.auto?'Auto':'Manual'}</span></div>
+ <button class="${pending.includes(f)?'primary':''}" data-cloud="open" data-id="${esc(f.id)}">${pending.includes(f)?tr('Review & approve','Review aur approve'):'Details'}</button></div>`).join('');
+ return `<div class="line"><h2>${tr('Approval queue','Approval queue')} · ${pending.length}</h2><button data-cloud="reload">Refresh</button></div>
+ ${pending.length?cards(pending):`<p>${tr('No fixes waiting. Autopilot will add reliable proposals here, or prepare one manually below.','Abhi approval pending nahi hai. Auto agent yahan fixes add karega, ya neeche manual fix banao.')}</p>`}
+ ${others.length?`<details class="history"><summary>${tr('Previous fixes and pull requests','Purane fixes aur PRs')} · ${others.length}</summary>${cards(others)}</details>`:''}`;
+}
+function refreshAutoUI(){
+ const panel=$('#autoPanel'),queue=$('#fixQueue');
+ if(panel)panel.innerHTML=autoPanel();
+ if(queue)queue.innerHTML=queuePanel();
+}
+async function runAutopilot(force=false){
+ if(!account?.github||!autoEnabled()||autoBusy||cloudBusy||loadError||page!=='dashboard'||document.hidden)return;
+ if(!force&&Date.now()-autoLast<600000)return;
+ if(pendingFixes().length>=5){autoState='queue-full';refreshAutoUI();return}
+ autoBusy=true;autoError='';autoState='scanning';autoLast=Date.now();refreshAutoUI();
+ const key=account.account,mode=autoMode();
+ try{
+  const r=await cloud('autoscan',{mode,aiConsent:mode==='ai'});
+  if(account?.account!==key)return;
+  autoState=r.status;
+  await reloadBoard();
+ }catch(e){if(account?.account===key){autoState='error';autoError=e.message;}}
+ finally{autoBusy=false;if(account?.account===key)refreshAutoUI()}
+}
+function startAutopilot(){
+ if(autoTimer)return;
+ autoTimer=setInterval(()=>runAutopilot(),15000);
+ window.addEventListener('focus',()=>runAutopilot());
+ document.addEventListener('visibilitychange',()=>runAutopilot());
+ runAutopilot();
+}
 function dashboard(){
  if(!account)return `<section class="panel cloud-start">
   <h2>${tr('Sign in to your workspace','Apne workspace mein login karo')}</h2>
@@ -77,15 +140,13 @@ function dashboard(){
   ${account.github?'<button data-cloud="logout">Sign out of GitHub</button>':'<a class="btn" target="_top" href="/signout-with-chatgpt?return_to=%2F">Sign out</a>'}</aside>
   <div class="cloud-main">
    ${loadError?`<p role="alert">${esc(loadError)}</p>`:''}
-   ${account.github?`<form class="panel cloud-card" id="solveForm"><h2>${tr('Fix a public issue','Public issue solve karo')}</h2>
+   ${account.github?`<section class="panel cloud-card auto-panel" id="autoPanel">${autoPanel()}</section>`:''}
+   <section class="panel cloud-card" id="fixQueue">${queuePanel()}</section>
+   ${account.github?`<form class="panel cloud-card" id="solveForm"><h2>${tr('Manual issue fix','Manual issue fix')}</h2>
    <p>${tr('Choose an issue in Discover or paste its GitHub link below. The online agent prepares one file for review.','Discover mein issue chuno ya link paste karo. Agent ek file ka change review ke liye banayega.')}</p>
    <div class="fix-modes"><div><strong>${tr('Basic Free','Basic Free')} <span class="chip easy">₹0</span></strong><p>${tr('Simple documentation typos. No API key.','Documentation typo fix. API key nahi chahiye.')}</p></div><div><strong>Advanced AI</strong><p>${account.ai?tr('OpenRouter connected. Free model limits apply.','OpenRouter connected hai.') : tr('Optional • connect OpenRouter for code issues.','Code issues ke liye OpenRouter connect karo.')}</p></div></div>
    <label class="field">GitHub issue URL<input required id="issueUrl" type="url" placeholder="https://github.com/owner/repo/issues/123" maxlength="245"></label>
    <div class="cloud-actions"><button class="primary">${tr('Prepare fix','Fix taiyaar karo')}</button><a class="btn" href="#discover">Discover</a></div></form>`:''}
-   <section class="panel cloud-card"><div class="line"><h2>${tr('Fixes and pull requests','Fixes aur PRs')}</h2><button data-cloud="reload">Refresh</button></div>
-   ${fixes.length?fixes.map(f=>`<div class="cloud-job"><div><p>${esc(f.ticket)} · ${stamp(f.created*1000)}</p><h3>${esc(f.title)}</h3><span class="chip easy">${esc(f.stage)}</span> <span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'}</span></div>
-    <button data-cloud="open" data-id="${esc(f.id)}">${f.stage==='review'?'Review':'Details'}</button></div>`).join(''):`<p>${tr('Your suggested changes and submitted pull requests will appear here.','Tumhare suggested fixes aur PRs yahan dikhenge.')}</p>`}
-   </section>
    <section class="panel cloud-card"><div class="line"><h2>${tr('Recent bookmarks','Saved issues')}</h2><a href="#saved">View all</a></div>
     ${saved.slice(0,4).map(i=>`<button class="cloud-bookmark" data-cloud="saved" data-ticket="${esc(key(i))}">${esc(i.title)}</button>`).join('')||'<p>Use the bookmark icon in Discover to save your first issue.</p>'}</section>
   </div></div>`;
@@ -129,7 +190,7 @@ async function verifyTarget(p,force=false){
  const box=$('#targetStatus');
  if(!box||p!==proposal)return;
  const checkbox=$('#reviewOK'),button=$('[data-cloud=submit]');
- checkbox.disabled=true;checkbox.checked=false;button.disabled=true;
+ checkbox.disabled=true;checkbox.checked=!!p.auto;button.disabled=true;
  box.textContent=tr('Checking PR permissions…','PR permissions check ho rahi hain…');
  await checkRepoAccess(force);
  if(box!==$('#targetStatus')||p!==proposal)return;
@@ -137,9 +198,10 @@ async function verifyTarget(p,force=false){
  const allowed=repoAccess?.repos.includes(target);
  if(allowed){
   box.innerHTML='<strong class="connected">PR access verified · '+esc(target)+'</strong>';
-  checkbox.disabled=false;return;
+  checkbox.disabled=false;if(p.auto)button.disabled=false;return;
  }
  const indeterminate=['partial','error'].includes(repoAccess?.status);
+ if(p.auto&&indeterminate)button.disabled=false;
  checkbox.disabled=!indeterminate;
  const message=indeterminate?tr('Access could not be confirmed here. It will be checked before creating a branch.','Access confirm nahi hua. Branch banane se pehle dobara check hoga.'):
   tr('Select this public repository on GitHub to enable submission.','PR bhejne ke liye GitHub par ye public repo select karo.');
@@ -164,13 +226,17 @@ function previewProposal(p){
  ${ready?`<p>${tr('The patch has not been executed or tested. Approval creates a public branch, commit and pull request as you. Repository workflows may run. No auto-merge.','Patch test nahi hua. Approval par tumhare naam se public branch, commit aur PR banega. Repo workflows chal sakte hain. Auto-merge band hai.')}</p>
  ${p.repo!==target?`<p>${external('https://github.com/'+p.repo+'/fork','Create your fork first')} · ${tr('Keep the original name.','Original naam rakho.')}</p>`:''}
  <div id="targetStatus" aria-live="polite"></div>
- <label class="confirm"><input id="reviewOK" type="checkbox" disabled>${tr('I reviewed this diff, checked the project rules and approve this exact public pull request.','Maine diff aur project rules check kiye hain. Main isi public PR ko approve karta hoon.')}</label>
+ ${p.auto?`<p class="small">${tr('By clicking approve, you confirm you reviewed the diff and project contribution rules and authorize this exact public PR.','Approve par click karne ka matlab: tumne diff aur project rules check kiye aur isi public PR ko authorize kiya.')}</p><input id="reviewOK" type="checkbox" checked hidden disabled>`:`<label class="confirm"><input id="reviewOK" type="checkbox" disabled>${tr('I reviewed this diff, checked the project rules and approve this exact public pull request.','Maine diff aur project rules check kiye hain. Main isi public PR ko approve karta hoon.')}</label>`}
  <button class="primary" data-cloud="submit" disabled>${tr('Approve & submit PR','Approve karke PR bhejo')}</button>`:''}
  ${['review','blocked'].includes(p.stage)?'<button data-cloud="discard">Discard proposal</button>':''}`;
  modal(tr('Review change','Change check karo'),body);
  if(ready)verifyTarget(p);
 }
 document.addEventListener('change',e=>{
+ if(e.target.id==='autoMode'){
+  if(e.target.value==='ai'&&!confirm(tr('Allow automatic scanning to send selected public issues and files to OpenRouter free models? No paid model will be requested.','Auto agent public issues aur files OpenRouter free models ko bhejega. Paid model use nahi hoga. Allow?'))){e.target.value=autoMode();return}
+  setPreference('mode',e.target.value);refreshAutoUI();
+ }
  if(e.target.id==='fixMode'){const mode=e.target.value;$('#modeDetails').textContent=modeDetails(mode);$('#modeConsent').textContent=modeConsent(mode);$('#sendOK').checked=false;$('[data-cloud=generate]').disabled=true;}
  if(e.target.id==='sendOK')$('[data-cloud=generate]').disabled=!e.target.checked;
  if(e.target.id==='reviewOK')$('[data-cloud=submit]').disabled=!e.target.checked;
@@ -185,6 +251,10 @@ document.addEventListener('submit',e=>{
 document.addEventListener('click',async e=>{
  const b=e.target.closest('[data-cloud]');if(!b||b.disabled)return;
  const action=b.dataset.cloud;
+ if(action==='auto-toggle'){
+  setPreference('enabled',autoEnabled()?'no':'yes');refreshAutoUI();if(autoEnabled())runAutopilot();return;
+ }
+ if(action==='auto-now')return runAutopilot(true);
  if(action==='solve')return solveDialog(openItem);
  if(action==='recheck')return verifyTarget(proposal,true);
  if(action==='dashboard'){$('dialog').close();location.hash='dashboard';return}
@@ -194,7 +264,7 @@ document.addEventListener('click',async e=>{
  b.disabled=true;cloudBusy=true;
  try{
   if(action==='logout'){await cloud('logout',{});location.replace('/');return}
-  if(action==='disconnect'){await cloud('disconnect',{});account.ai=false;render();return}
+  if(action==='disconnect'){await cloud('disconnect',{});account.ai=false;setPreference('mode','basic');render();return}
   if(action==='reload'){await Promise.all([reloadBoard(),checkRepoAccess(true)]);loadError='';render();return}
   if(action==='open'){previewProposal(await cloud('fix/'+b.dataset.id));return}
   if(action==='discard'){

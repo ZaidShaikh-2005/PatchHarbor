@@ -85,7 +85,7 @@ function render(){
   $('#privacy').textContent=account?tr('Bookmarks and notes sync to your cloud account.','Bookmarks aur notes cloud mein sync hote hain.'):tr('Notes and bookmarks stay in this browser.','Notes aur bookmarks isi browser mein rahenge.');
   accountHeader();
   $('#workspace').innerHTML=page==='dashboard'?dashboard():page==='growth'?growth():page==='review'?review():explorer();
-  if(page==='dashboard'&&account?.github)checkRepoAccess();
+  if(page==='dashboard'&&account?.github){checkRepoAccess();startAutopilot();runAutopilot();}
   if(page==='discover'||page==='saved')list();
   if(page==='review'&&patchText)showPatch();
 }

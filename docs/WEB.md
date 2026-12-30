@@ -2,6 +2,10 @@
 
 [Open the public workspace](https://patchharbor-zaid.fancythistle128.chatgpt.site/)
 
+## Autopilot — no issue URL needed
+
+Sign in to the cloud dashboard. Autopilot is on by default and scans immediately and approximately every ten minutes when the dashboard is active. Pause or resume it, or choose Search now (the server rate limits scans). It prioritizes accessible public repositories and then looks for unassigned public issues inviting contributions. It skips unsuitable, ambiguous, restricted, and already handled issues, and saves at most one proposal per scan, with a five-pending-proposal limit. Basic Free requires no AI key and can handle a unique explicit documentation replacement or one known typo in a named documentation file. Connect OpenRouter and explicitly choose automatic AI processing for broader code, UI, accessibility, localization, test and documentation proposals. Only the free model route is requested. Automatic mode never executes repository code or opens PRs. Review a proposal and explicitly approve its exact PR; repository permissions and a fork may be required. Manual issue-link generation remains available. Every account has its own queue. Closing/hiding the dashboard pauses automatic requests; it is not a 24/7 cloud daemon. Proposals are untested and may expire or be rejected if the issue or base changes.
+
 ## Quick start
 
 1. Choose English or Hinglish in the header. Use the palette button for Dark, Light, Arcade Dark or Arcade Light.

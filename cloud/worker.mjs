@@ -200,11 +200,11 @@ async function api(req,env,path){
  }
  if(req.method==='GET'&&path==='/api/dashboard'){
   const saved=await stmt(env,'SELECT data FROM ph_saved WHERE account=? ORDER BY updated DESC LIMIT 200',u.account).all();
-  const fixes=await stmt(env,'SELECT id,ticket,stage,created,result,json_extract(data,\'$.title\') title,json_extract(data,\'$.mode\') mode FROM ph_fix WHERE account=? ORDER BY created DESC LIMIT 30',u.account).all();
+  const fixes=await stmt(env,'SELECT id,ticket,stage,created,result,json_extract(data,\'$.title\') title,json_extract(data,\'$.mode\') mode,json_extract(data,\'$.auto\') auto FROM ph_fix WHERE account=? AND stage!=\'discarded\' ORDER BY CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN 0 ELSE 1 END, created DESC LIMIT 30',u.account).all();
   return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:fixes.results});
  }
  if(req.method==='GET'&&/^\/api\/fix\/[\w-]{43}$/.test(path)&&u.github){
-  const row=await stmt(env,'SELECT * FROM ph_fix WHERE id=? AND account=?',path.split('/').pop(),u.account).first();
+  const row=await stmt(env,'SELECT * FROM ph_fix WHERE id=? AND account=? AND stage!=\'discarded\'',path.split('/').pop(),u.account).first();
   check(row,'Proposal unavailable.',404);
   return json({...JSON.parse(row.data),id:row.id,stage:row.stage,created:row.created,result:row.result});
  }
@@ -237,9 +237,10 @@ async function api(req,env,path){
   await stmt(env,'UPDATE ph_session SET ai=NULL WHERE sid=?',u.sid).run();return json({ok:true});
  }
  if(path==='/api/discard'){
-  const r=await stmt(env,"DELETE FROM ph_fix WHERE id=? AND account=? AND stage IN ('review','blocked')",x.id,u.account).run();
+  const r=await stmt(env,"UPDATE ph_fix SET stage='discarded',data='{}',result=NULL WHERE id=? AND account=? AND stage IN ('review','blocked')",x.id,u.account).run();
   check(r.meta.changes,'Proposal cannot be removed.',409);return json({ok:true});
  }
+ if(path==='/api/autoscan')return autoScan(env,u,x);
  if(path==='/api/generate')return generate(env,u,x);
  if(path==='/api/submit')return submit(env,u,x);
  throw new Problem('Route unavailable.',404);
@@ -271,13 +272,14 @@ export default {
 };
 
 // Bounded, single-file public fixes. Never run repository code in the Worker.
+const noAutomation=/\b(?:no automated (?:contributions?|pull requests?|prs?|patches)|(?:do not|don't|never|must not) (?:submit|accept|use) (?:automated|bot.generated|machine.generated) (?:contributions?|pull requests?|prs?|patches)|(?:automated|bot.generated) (?:contributions?|pull requests?|prs?).{0,35}(?:not allowed|prohibited|banned))\b/i;
 const noAI=/\b(no (generative )?(ai|llm)|(?:do not|don't|must not|cannot|never|avoid) (?:use |submit |accept )?(?:generative )?(?:ai|llm|copilot)|(?:ai|llm|copilot).{0,50}(prohibited|not allowed|not permitted|banned))\b/i;
 const sensitive=/\b(exploit|CVE-\d+|ransomware|credential theft|malware|remote code execution|sql injection|authentication bypass|vulnerability|privilege escalation|buffer overflow|cryptanalysis|passwords?|private key|oauth|access token)\b|github_pat_|gh[pousr]_[a-z0-9]{12,}|sk-[a-z0-9_.-]{16,}|ignore (?:all )?(?:previous|prior|system) instructions/i;
 const docPath=p=>allowedPath(p)&&/\.(md|rst|txt)$/i.test(p);
 const allowedPath=p=>typeof p==='string'&&p.length<160&&/^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.(md|rst|txt|py|js|ts|tsx|jsx|css|html|go|java|rs)$/i.test(p)&&!p.includes('..')&&!/(^|\/)(node_modules|dist|vendor|build|auth|crypto|security|credentials|password|login|tokens?|secret|keys?|deploy|setup|install|scripts|requirements|lock|config|settings|permissions|policy|dockerfile|webhook|generated)([._/-]|$)|\.min\./i.test(p);
 const validSha=s=>/^[a-f0-9]{40}$/.test(s);
 function validateText(text){
- check(typeof text==='string'&&!sensitive.test(text)&&!noAI.test(text)&&!(/[\x00\u202a-\u202e\u2066-\u2069]/u.test(text)),'Manual review required for sensitive material or repository restrictions.',422);
+ check(typeof text==='string'&&!sensitive.test(text)&&!noAI.test(text)&&!noAutomation.test(text)&&!(/[\x00\u202a-\u202e\u2066-\u2069]/u.test(text)),'Manual review required for sensitive material or repository restrictions.',422);
 }
 async function inspectIssue(x,token){
  const root='/repos/'+x.repo;
@@ -321,11 +323,17 @@ async function context(x,token){
  if(x.path)check(allowedPath(x.path),'Choose a supported source or documentation file.');
  const basic=x.mode==='basic';
  if(basic&&x.path)check(docPath(x.path),'Basic mode supports Markdown, RST and text documentation.',422);
- const named=f=>text.toLowerCase().includes(f.path.toLowerCase())||text.toLowerCase().includes(f.path.split('/').at(-1).toLowerCase());
+ const named=f=>text.toLowerCase().includes(f.path.toLowerCase())||text.toLowerCase().includes(f.path.split('/').at(-1).toLowerCase())||(x.auto&&/^README\.md$/i.test(f.path)&&/\breadme\b/i.test(text));
  const list=entries.filter(f=>(basic?docPath(f.path)&&(x.path||named(f)):allowedPath(f.path))&&f.size>0&&f.size<=16000&&(!x.path||x.path===f.path))
    .sort((a,b)=>rankFile(b.path,text)-rankFile(a.path,text)||a.path.length-b.path.length);
  check(list.length,basic?'Basic mode needs a small documentation file named in the issue or selected by path.':'No suitable file found. Try an existing source file below 16 KB.');
  if(basic)check(list.length<=4&&list.reduce((n,f)=>n+f.size,0)<=24000,'Choose the exact documentation file path.',422);
+ if(x.auto){
+  const dirs=new Set(list.slice(0,4).flatMap(f=>{const parts=f.path.split('/');return parts.slice(0,-1).map((_,i)=>parts.slice(0,i+1).join('/'));}));
+  const nested=entries.filter(f=>dirs.has(f.path.split('/').slice(0,-1).join('/'))&&/^(?:AGENTS\.md|CONTRIBUTING(?:\.md|\.rst)?)$/i.test(f.path.split('/').at(-1))&&!policies.includes(f));
+  check(nested.length<=6,'Review nested contribution rules manually.');
+  for(const f of nested)await fileAt(root,sha,f.path,token,64000);
+ }
  const files=[];let bytes=0;
  for(const f of list.slice(0,8)){
   if(bytes+f.size>24000)continue;
@@ -358,7 +366,7 @@ function applyEdit(files,reply){
 // Basic mode accepts one explicit, plain-text correction from the issue, or
 // one quoted known spelling mistake. No model, shell, or repository execution.
 const spelling=Object.freeze({teh:'the',recieve:'receive',recieved:'received',adn:'and',definately:'definitely',seperate:'separate',occured:'occurred',wierd:'weird',documetation:'documentation',instalation:'installation',exmaple:'example',fucntion:'function',wlcome:'welcome',enviroment:'environment',dependancy:'dependency',sucessful:'successful'});
-function basicEdit(files,text){
+function basicPair(text){
  const quoted="[`'\"“‘]([A-Za-z0-9]+(?:[ -][A-Za-z0-9]+){0,12})[`'\"”’]";
  const pairs=new Map();
  function add(before,after){
@@ -378,6 +386,10 @@ function basicEdit(files,text){
  const {before,after}=[...pairs.values()][0];
  check(before.length<=120&&after.length<=120,'Basic mode supports short text corrections.',422);
  validateText(before);validateText(after);
+ return {before,after};
+}
+function basicEdit(files,text){
+ const {before,after}=basicPair(text);
  const matches=[];
  for(const f of files){
   // Match one whole word or phrase, with an exact single occurrence in the file.
@@ -396,6 +408,28 @@ function basicEdit(files,text){
  check(matches.length===1,'No single, unambiguous documentation match. Choose the exact file or review manually.',422);
  return applyEdit(matches,JSON.stringify({path:matches[0].path,before,after,summary:'One exact text correction from the issue. Review the surrounding text before submitting.'}));
 }
+// For an issue explicitly requesting a typo fix in a named doc, allow one
+// dictionary typo found in that file even if the reporter did not quote it.
+function autoBasicEdit(files,text){
+ try{basicPair(text)}catch(e){
+  check(/\b(typos?|spelling|misspell(?:ed|ing)?)\b/i.test(text),'No explicit correction.',422);
+  const found=[];
+  for(const f of files)for(const old of Object.keys(spelling)){
+   const variants=[old,old[0].toUpperCase()+old.slice(1)];
+   for(const before of variants){
+    const after=before===old?spelling[old]:spelling[old][0].toUpperCase()+spelling[old].slice(1);
+    if(!f.content.includes(before))continue;
+    try{
+     const fix=basicEdit(files,'Replace "'+before+'" with "'+after+'"');
+     if(fix.path===f.path)found.push(fix);
+    }catch{}
+   }
+  }
+  check(found.length===1,'No single safe dictionary correction in the named documentation.',422);
+  return {...found[0],summary:'One known spelling mistake found in the named documentation. Verify it addresses the issue before approval.'};
+ }
+ return basicEdit(files,text);
+}
 async function generate(env,u,x){
  const k=ticket(x);
  const mode=x.mode??'ai';
@@ -403,10 +437,19 @@ async function generate(env,u,x){
  check(x.confirm===true,'Confirm the issue and project rules first.',403);
  if(mode==='ai')check(u.ai,'Connect OpenRouter and confirm AI use first.',403);
  await quota(env,u,'generate',12);
+ return json(await prepareProposal(env,u,x,mode,false));
+}
+async function prepareProposal(env,u,x,mode,auto){
+ const k=ticket(x);
  const token=await open(env,'github:'+u.sid,u.credential);
- const {files,repo,issue,base,sha,text}=await context({...x,mode},token);
+ const {files,repo,issue,base,sha,text}=await context({...x,mode,auto},token);
+ if(auto){
+  // Do not draft unsolicited contributions without an invitation (unless it is the user's own repo).
+  check(repo.owner?.id&&('gh:'+repo.owner.id===u.account||issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name))), 'No clear invitation to contribute.',422);
+  check(mode==='basic'||files.some(f=>rankFile(f.path,text)>=12),'No relevant source file could be identified.',422);
+ }
  let edit;
- if(mode==='basic')edit=basicEdit(files,text);
+ if(mode==='basic')edit=auto?autoBasicEdit(files,text):basicEdit(files,text);
  else{
  const modelKey=await open(env,'ai:'+u.sid,u.ai);
  const input={issue:text.slice(0,4500),files:files.map(({path,content})=>({path,content}))};
@@ -419,10 +462,73 @@ async function generate(env,u,x){
  const id=random(),branch='patchharbor/issue-'+x.number+'-'+id.slice(0,9).toLowerCase();
  const title='Fix #'+x.number+' · '+issue.title.replace(/[@\r\n]/g,' ').slice(0,115);
  const body='Addresses #'+x.number+'.\n\n'+(mode==='basic'?'Rules-based documentation correction':'AI-assisted change')+' in '+edit.path+'. Reviewed by @'+u.login+' before submission.\n\nAutomated tests were not run by the online workspace. Please verify before merging.';
- const proposal={...edit,mode,repo:repo.full_name,repoId:repo.id,base,sha,number:x.number,issueUpdated:issue.updated_at,title,body,branch,login:u.login};
+ const proposal={...edit,mode,auto,repo:repo.full_name,repoId:repo.id,base,sha,number:x.number,issueUpdated:issue.updated_at,title,body,branch,login:u.login};
  proposal.approval=await digest(id+JSON.stringify(proposal));
- await stmt(env,'INSERT INTO ph_fix(id,account,ticket,stage,data,created) VALUES(?,?,?,?,?,?)',id,u.account,k,'review',JSON.stringify(proposal),now()).run();
- return json({...proposal,id,stage:'review',created:now()});
+ const row=await stmt(env,`INSERT INTO ph_fix(id,account,ticket,stage,data,created)
+  SELECT ?,?,?,?,?,? WHERE ?=0 OR NOT EXISTS(SELECT 1 FROM ph_fix WHERE account=? AND ticket=?)`,
+  id,u.account,k,'review',JSON.stringify(proposal),now(),auto?1:0,u.account,k).run();
+ check(row.meta.changes===1,'Already reviewed or queued.',409);
+ return {...proposal,id,stage:'review',created:now()};
+}
+
+// Auto mode only reads public GitHub data and generates proposals. It never calls submit.
+// Rate limits and attempted-ticket records live in the existing quota table.
+async function autoScan(env,u,x){
+ check(x.mode==='basic'||x.mode==='ai','Choose an automatic fix mode.');
+ if(x.mode==='ai')check(x.aiConsent===true&&u.ai,'Connect OpenRouter and enable automatic AI processing first.',403);
+ const ready=await stmt(env,"SELECT count(*) n FROM ph_fix WHERE account=? AND stage='review' AND created>?",u.account,now()-86400).first();
+ if(ready.n>=5)return json({status:'queue-full',checked:0,created:0});
+ const slot=Math.floor(now()/600);
+ try{await quota(env,u,'auto-scan:'+slot,1)}catch(e){if(e instanceof Problem&&e.status===429)return json({status:'cooldown',checked:0,created:0});throw e;}
+ await quota(env,u,'auto-scan',6);
+ const token=await open(env,'github:'+u.sid,u.credential);
+ const filters='is:issue is:open is:public no:assignee -linked:pr';
+ // Rotate searches across documentation, content, localization, UI, tests and code.
+ const terms=x.mode==='basic'?['typo in:title','README.md typo','documentation in:title','spelling in:title','replace in:title','docs typo']:
+  ['bug in:title','documentation in:title','accessibility in:title','translation in:title','test in:title','UI in:title','enhancement in:title','typo in:title'];
+ const term=terms[slot%terms.length];
+ const query=async q=>(await git('/search/issues?'+new URLSearchParams({q,sort:'updated',order:'desc',per_page:'25'}),token,{limit:2000000})).items||[];
+ let owned=[];
+ try{
+  const access=await installationAccess(env,u,token);
+  if(access.repos.length)owned=await query(filters+' repo:'+access.repos[slot%access.repos.length]);
+ }catch(e){if(e instanceof Problem&&e.status===401)throw e;}
+ const invitation=slot%2?'help wanted':'good first issue';
+ let checked=0,aiAttempted=false;
+ // Prefer repositories already accessible for PRs. Avoid losing local results if public search is rate-limited.
+ for(const source of [()=>owned,()=>query(filters+' label:"'+invitation+'" '+term),()=>query(filters+' label:"'+(invitation==='help wanted'?'good first issue':'help wanted')+'" '+(x.mode==='basic'?'typo in:title':terms[(slot+1)%terms.length]))]){
+  if(checked>=3||aiAttempted)break;
+  for(const issue of await source()){
+  if(checked>=3||aiAttempted)break;
+  const repo=issue.repository_url?.match(/^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/)?.[1];
+  if(!validRepo(repo)||!Number.isSafeInteger(issue.number)||issue.number<1||issue.pull_request||issue.state!=='open'||issue.locked||issue.assignees?.length)continue;
+  const task={repo,number:issue.number},k=ticket(task);
+  const text=String(issue.title||'')+'\n'+String(issue.body||'');
+  let mode='basic';
+  try{validateText(text)}catch{continue}
+  const namedDoc=/\.(md|rst|txt)\b|\breadme\b/i.test(text);
+  let explicit=false;try{basicPair(text);explicit=true}catch{}
+  if(!namedDoc||(!explicit&&!/\b(typos?|spelling|misspell(?:ed|ing)?)\b/i.test(text))){
+   if(x.mode!=='ai'||text.length<55||aiAttempted)continue;mode='ai';
+  }
+  if(await stmt(env,'SELECT id FROM ph_fix WHERE account=? AND ticket=? LIMIT 1',u.account,k).first())continue;
+  const hour=Math.floor(now()/3600);
+  if(await stmt(env,'SELECT hits FROM ph_limit WHERE account=? AND action=? AND bucket>=? LIMIT 1',u.account,'auto-ticket:'+k,hour-1).first())continue;
+  // Atomic claim prevents duplicate work across tabs. Claims age out after the next hour.
+  try{await quota(env,u,'auto-ticket:'+k,1)}catch{continue}
+  checked++;
+  try{
+   if(mode==='ai'){aiAttempted=true;await quota(env,u,'auto-ai',6)}
+   const p=await prepareProposal(env,u,task,mode,true);
+   return json({status:'ready',checked,created:1,id:p.id});
+  }catch(e){
+   if(!(e instanceof Problem)||e.status===401||e.status===429||e.status>=500)throw e;
+   // A rejected, stale, or unsupported candidate is not a solved issue.
+  }
+  if(aiAttempted)break;
+ }
+ }
+ return json({status:'no-match',checked,created:0});
 }
 
 async function submit(env,u,x){

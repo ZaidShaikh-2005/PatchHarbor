@@ -8,6 +8,10 @@ PatchHarbor combines a public cloud dashboard with a self-hosted workbench for o
 
 **v0.2.0-rc.1** · Python 3.11+ · MIT · Read-only desktop agent · Approval-based web submissions
 
+## Autopilot — no issue URL needed
+
+Sign in to the cloud dashboard. Autopilot is on by default and scans immediately and approximately every ten minutes when the dashboard is active. Pause or resume it, or choose Search now (the server rate limits scans). It prioritizes accessible public repositories and then looks for unassigned public issues inviting contributions. It skips unsuitable, ambiguous, restricted, and already handled issues, and saves at most one proposal per scan, with a five-pending-proposal limit. Basic Free requires no AI key and can handle a unique explicit documentation replacement or one known typo in a named documentation file. Connect OpenRouter and explicitly choose automatic AI processing for broader code, UI, accessibility, localization, test and documentation proposals. Only the free model route is requested. Automatic mode never executes repository code or opens PRs. Review a proposal and explicitly approve its exact PR; repository permissions and a fork may be required. Manual issue-link generation remains available. Every account has its own queue. Closing/hiding the dashboard pauses automatic requests; it is not a 24/7 cloud daemon. Proposals are untested and may expire or be rejected if the issue or base changes.
+
 ## Use it in your browser
 
 Open [Discover](https://patchharbor-zaid.fancythistle128.chatgpt.site/#discover), choose a language and label, then press **Run scan**. Open an issue to see the description, save a note or visit GitHub. **Saved** keeps guest bookmarks on this device and syncs signed-in bookmarks to a personal cloud account. **Review** reads a local Git diff. **Growth** looks up public profile statistics. Switch between English and Hinglish and choose one of four themes in the header.
