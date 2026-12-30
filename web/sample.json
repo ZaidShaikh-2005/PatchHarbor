@@ -1,0 +1,130 @@
+[
+  {
+    "repo": "syedasadali594-droid/carrycost",
+    "number": 2,
+    "title": "Add tests for rel_path on Windows and POSIX paths",
+    "labels": [
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:36:05Z",
+    "comments": 0
+  },
+  {
+    "repo": "mehmoodahmad1/besto-local-seo-audit",
+    "number": 10,
+    "title": "Add exit codes and JSON schema reference to README",
+    "labels": [
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:43:48Z",
+    "comments": 0
+  },
+  {
+    "repo": "repowise-dev/repowise",
+    "number": 8887,
+    "title": "[Bug] `repowise context <unknown name>` prints \": Target not found\" and exits 0",
+    "labels": [
+      "bug",
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:39:21Z",
+    "comments": 1
+  },
+  {
+    "repo": "Firmable/firmable-api-gtm-starter-kit",
+    "number": 97,
+    "title": "Add scope=\"col\" to the header cells built by the three explorer scripts",
+    "labels": [
+      "good first issue",
+      "accessibility",
+      "javascript"
+    ],
+    "updated": "2026-12-30T05:34:56Z",
+    "comments": 0
+  },
+  {
+    "repo": "study8677/PromptLint",
+    "number": 34,
+    "title": "Validate explicit JSON constraint expect values",
+    "labels": [
+      "bug",
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:31:52Z",
+    "comments": 0
+  },
+  {
+    "repo": "Firmable/firmable-api-gtm-starter-kit",
+    "number": 96,
+    "title": "Document the results.csv columns in the account-qualification README",
+    "labels": [
+      "documentation",
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:34:54Z",
+    "comments": 0
+  },
+  {
+    "repo": "Ibrahem-al/loadcap",
+    "number": 140,
+    "title": "loadcap run: cmake -S . -B out asks for half of the machine",
+    "labels": [
+      "bug",
+      "help wanted",
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:35:36Z",
+    "comments": 0
+  },
+  {
+    "repo": "syedasadali594-droid/carrycost",
+    "number": 3,
+    "title": "Count images in tool results in the carry ledger",
+    "labels": [
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:36:14Z",
+    "comments": 0
+  },
+  {
+    "repo": "mehmoodahmad1/besto-local-seo-audit",
+    "number": 8,
+    "title": "Add --user-agent CLI flag",
+    "labels": [
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:43:30Z",
+    "comments": 0
+  },
+  {
+    "repo": "mehmoodahmad1/besto-local-seo-audit",
+    "number": 9,
+    "title": "Detect canonical link presence and mismatch",
+    "labels": [
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:43:38Z",
+    "comments": 0
+  },
+  {
+    "repo": "syedasadali594-droid/carrycost",
+    "number": 1,
+    "title": "Handle a subagent file vanishing while listing sessions",
+    "labels": [
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:35:39Z",
+    "comments": 0
+  },
+  {
+    "repo": "learningdebunked/Dependency-OPS-Sentinel",
+    "number": 96,
+    "title": "Docs: architecture page with diagrams, contributor onboarding and a quickstart video script",
+    "labels": [
+      "documentation",
+      "good first issue"
+    ],
+    "updated": "2026-12-30T05:44:07Z",
+    "comments": 0
+  }
+]

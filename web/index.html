@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PatchHarbor • GitHub issue explorer</title>
+<meta name="description" content="Discover open GitHub issues, organize a contribution queue and review patches in your browser.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://api.github.com; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="mark.svg">
+<link rel="stylesheet" href="world.css">
+<link rel="stylesheet" href="explorer.css">
+<script src="world.js" defer></script>
+<script src="explorer.js" defer></script>
+</head>
+<body>
+<header class="top">
+ <div class="wrap">
+  <a class="brand" href="#discover" aria-label="PatchHarbor home"></a>
+  <nav aria-label="Workspace"></nav>
+  <div class="controls">
+   <select id="language" aria-label="Interface language"><option value="en">English</option><option value="hi">Hinglish</option></select>
+   <label class="palette"></label>
+   <button data-action="guide" class="square" aria-label="How to use" title="How to use" data-icon="guide"></button>
+   <a class="square repo-link" href="https://github.com/ZaidShaikh-2005/PatchHarbor" target="_blank" rel="noopener" aria-label="GitHub repository" title="GitHub repository" data-icon="github"></a>
+  </div>
+ </div>
+</header>
+<main class="wrap">
+ <section class="hero scenic">
+  <canvas class="harbor" aria-hidden="true"></canvas>
+  <div class="intro"><div class="eyebrow" id="context"></div><h1 id="title"></h1><p id="lead"></p></div>
+ </section>
+ <div id="workspace"></div>
+</main>
+<footer class="wrap"><span>PatchHarbor &nbsp;·&nbsp; <a href="https://github.com/ZaidShaikh-2005" rel="noopener" target="_blank">Zaid Shaikh</a></span><button class="link" data-action="guide">Setup &amp; FAQ</button><span id="privacy"></span></footer>
+<dialog aria-labelledby="modalTitle"><div class="line modalhead"><h2 id="modalTitle"></h2><button class="square" data-action="close" aria-label="Close" data-icon="close"></button></div><div id="content"></div></dialog>
+<div role="status" id="toast" hidden></div>
+<noscript>Enable JavaScript to scan GitHub and review issues.</noscript>
+</body></html>

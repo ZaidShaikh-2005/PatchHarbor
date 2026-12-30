@@ -15,6 +15,12 @@ from .store import add_action, remember, expand, one, log, value, setval
 from .workers import handle
 
 UI=Path(__file__).with_name('ui')
+# Only shipped UI resources are available before sign-in.
+THEME_ASSETS={
+    'world.js':'text/javascript', 'world.css':'text/css',
+    'fonts/pressstart2p.ttf':'font/ttf', 'fonts/rajdhani.ttf':'font/ttf'
+}
+PUBLIC_PATHS={'/','/app.js','/style.css','/identity'} | {'/'+name for name in THEME_ASSETS}
 
 def create_app(store,role='local',background=True):
     agent=Agent(store,role)
@@ -38,7 +44,7 @@ def create_app(store,role='local',background=True):
         if req.headers.get('origin') not in (None,'http://'+host,'https://'+host):
             return Response(status_code=403)
         path=req.url.path
-        if path not in ('/','/app.js','/style.css','/identity'):
+        if path not in PUBLIC_PATHS:
             expected=admin
             if path.startswith('/worker/'):
                 expected=keys.get(path.split('/')[2])
@@ -79,6 +85,14 @@ def create_app(store,role='local',background=True):
     @app.get('/style.css')
     def style():
         return FileResponse(UI/'style.css')
+
+    def static_asset(name):
+        def asset():
+            return FileResponse(UI/name,media_type=THEME_ASSETS[name])
+        return asset
+
+    for name in THEME_ASSETS:
+        app.add_api_route('/'+name,static_asset(name),methods=['GET'])
 
     @app.get('/api/state')
     def state():

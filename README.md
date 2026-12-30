@@ -2,11 +2,17 @@
 
 **Find a small bug. Reproduce it. Review the evidence.**
 
+[Open PatchHarbor online](https://patchharbor-zaid.fancythistle128.chatgpt.site/) · [Windows setup](docs/WINDOWS.md) · [Usage guide](docs/WEB.md)
+
 PatchHarbor is a self-hosted workbench for open-source contributors. It scans GitHub, ranks opportunities, records test results and keeps suggested changes in a private queue. It can run offline with a synthetic repository, or use a local coding model for a real workspace.
 
 **v0.2.0-rc.1** · Python 3.11+ · MIT · Read-only GitHub access
 
-![PatchHarbor dashboard with a sample contribution, a review queue and test results](docs/media/desk.png)
+## Use it in your browser
+
+Open [Discover](https://patchharbor-zaid.fancythistle128.chatgpt.site/#discover), choose a language and label, then press **Run scan**. Open an issue to see the description, save a note or visit GitHub. **Saved** stays in the current browser. **Review** reads a local Git diff. **Growth** looks up public profile statistics. Switch between English and Hinglish and choose one of four themes in the header.
+
+The public site uses anonymous GitHub reads. Keep the private dashboard key on your PC. Run the Python agent locally for background jobs, isolated tests, patch generation and approvals.
 
 ## What you can do
 
@@ -32,7 +38,7 @@ python -m harbor demo review.patch
 
 The demo creates a temporary repository. It uses a literal input example to find an off-by-one comparison, checks the regression, generates a local commit and writes a patch. It requires no model. Run it with a new output filename.
 
-For a sandbox dashboard, run `python -m harbor serve`. Get the key from `python -m harbor key` in a private terminal and open [the local dashboard](http://127.0.0.1:8765). The screenshots show only synthetic data.
+For a sandbox dashboard, run `python -m harbor serve`. Get the key from `python -m harbor key` in a private terminal and open [the local dashboard](http://127.0.0.1:8765).
 
 ## Read public GitHub data
 
@@ -52,8 +58,6 @@ On x64 Linux or Windows, the optional `python -m harbor model` command verifies 
 ## Windows preview
 
 Extract the package to a permanent user directory. Read [the Windows guide](docs/WINDOWS.md), then run **Setup-Windows.cmd**. The setup uses an existing Python installation, Git and an optional Docker Linux backend. It starts a private local controller and can work in discovery-only mode. Windows execution, login recovery and Docker validation remain pending. Startup registration is separate and optional.
-
-<img src="docs/media/mobile.png" width="290" alt="Mobile dashboard showing a synthetic review queue">
 
 ## Scope and evidence
 

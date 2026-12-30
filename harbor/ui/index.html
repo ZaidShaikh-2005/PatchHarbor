@@ -2,19 +2,38 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PatchHarbor</title>
-<link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+<title>PatchHarbor · Local agent</title>
+<link rel="stylesheet" href="/world.css"><link rel="stylesheet" href="/style.css">
+<script src="/world.js" defer></script><script src="/app.js" defer></script>
 </head>
 <body>
-<template id="brand"><svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#5de0ba"/><path d="M10 26V11h10a5 5 0 0 1 0 10H10m7-6v11m-4-3 4 4 4-4" stroke="#0c302d" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/></svg><b>PatchHarbor</b></template>
-<section id="login"><form id="signin" class="panel"><div class="brand"></div><h1>Private workspace</h1><p>Use the key from your local instance.</p><code>python -m harbor key</code><label>Dashboard key<input required id="key" type="password" autocomplete="off" autofocus></label><button class="primary">Open dashboard</button><p id="login-error" role="alert"></p></form></section>
+<section id="login">
+ <form id="signin" class="panel">
+  <div class="scenic"><canvas class="harbor" aria-hidden="true"></canvas><div class="brand"></div></div>
+  <div class="loginBody">
+   <div class="row"><h1>Private workspace</h1><div class="spacer"></div><label class="palette"></label></div>
+   <p>Use the key shown by your local launcher or run this command in the same environment.</p>
+   <code>python -m harbor key</code>
+   <label>Dashboard key<input required id="key" type="password" autocomplete="off" autofocus></label>
+   <button class="primary">Open dashboard</button>
+   <p id="login-error" role="alert"></p>
+  </div>
+ </form>
+</section>
 <div id="shell" hidden>
-<aside><div class="brand"></div><small>WORKSPACE</small><nav></nav><div class="sidefoot"><div id="network"></div><button data-do="logout">Lock dashboard</button></div></aside>
-<main>
-<header><button id="menu" data-do="menu" aria-label="Menu">☰</button><div id="crumb"></div><div class="spacer"></div><button data-do="export" id="export">↓ &nbsp; Export</button><button class="danger" data-do="emergency">Emergency stop</button></header>
-<div id="view"></div>
-</main></div>
-<dialog><div class="modalTitle"><h2 id="dialog-title"></h2><button data-do="close" aria-label="Close">×</button></div><div id="details"></div></dialog>
+ <aside>
+  <div class="brand"></div>
+  <small>WORKSPACE</small><nav aria-label="Workspace"></nav>
+  <div class="sidefoot"><div id="network"></div><button data-do="logout">Lock dashboard</button></div>
+ </aside>
+ <main>
+  <header><button id="menu" data-do="menu" aria-label="Menu">☰</button><div id="crumb"></div><div class="spacer"></div>
+   <label class="palette"></label><button data-do="export" id="export">Export</button><button class="danger" data-do="emergency">Emergency stop</button>
+  </header>
+  <div id="view"></div>
+ </main>
+</div>
+<dialog aria-labelledby="dialog-title"><div class="modalTitle"><h2 id="dialog-title"></h2><button data-do="close" aria-label="Close">×</button></div><div id="details"></div></dialog>
 <div role="status" id="toast" hidden></div>
 </body>
 </html>

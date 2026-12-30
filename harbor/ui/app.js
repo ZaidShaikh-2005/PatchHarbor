@@ -20,9 +20,9 @@ const panel=(title,body,action='')=>`<section class="panel"><div class="panelTit
 const kpi=(title,n,note,k)=>`<div class="kpi"><div class="row">${esc(title)}${icon(k)}</div><div class="number">${esc(n)}</div><p>${esc(note)}</p></div>`;
 const item=(title,sub,right='')=>`<div class="item"><div><h3>${esc(title)}</h3><p>${esc(sub)}</p></div>${right}</div>`;
 const heading=(title,desc,tools='')=>`<div class="heading"><div><h1>${esc(title)}</h1><p>${esc(desc)}</p></div><div class="tools">${tools}</div></div>`;
-const go=name=>button('View all →','page',name,'link');
+const go=name=>button('View all','page',name,'link');
 let key=sessionStorage.getItem('harbor')||'',page='Overview',state,records=[],query='',lastAlert,toastTimer,busy=false,online=false;
-$$('.brand').forEach(e=>e.innerHTML=$('#brand').innerHTML);
+
 async function api(path,body){
  const resp=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
  if(resp.status===401){lock();throw Error('Check the dashboard key.');}
@@ -55,9 +55,10 @@ function overview(){
  const s=state, cfg=s.settings, queue=s.jobs.filter(j=>j.state==='running'||j.state==='queued'),pending=s.actions.filter(a=>a.status==='pending');
  const fixes=s.jobs.filter(j=>j.kind==='fix'&&j.state==='done'),proved=fixes.filter(j=>j.result.failed),tests=fixes.reduce((n,j)=>n+(j.result.tests||0),0);
  const failed=s.jobs.filter(j=>j.state==='failed').length;
- return heading('Overview','Your contribution queue, test results and review decisions.',controls())+
+ return '<div class="scenic localHero"><canvas class="harbor" aria-hidden="true"></canvas>'+
+ heading('Overview','Your contribution queue, tests and decisions.',controls())+'</div>'+
  (s.sealed?'<div class="banner"><strong>Offline sandbox</strong> Synthetic GitHub data. Approvals stay local. Publishing is locked.</div>':'<div class="banner"><strong>GitHub · Read only</strong> Public work stays in your review queue. Delivery is disabled.</div>')+
- `<div class="kpis">${kpi('Opportunities',s.opportunities.length,s.repos.length+' repositories tracked','Discovery')}
+ `<div class="kpis">${kpi('Opportunities',s.opportunities.length,s.repos.length+(s.repos.length===1?' repository tracked':' repositories tracked'),'Discovery')}
  ${kpi('Tested fixes',fixes.length,proved.length+(proved.length===1?' bug reproduced':' bugs reproduced'),'Tasks')}
  ${kpi('For review',pending.length,'Requires your decision','Approvals')}
  ${kpi('Active tasks',queue.length,failed+' need attention','Activity')}</div>
@@ -86,7 +87,7 @@ function growth(){
  const chart=k=>{
   if(history.length<2)return empty('A second snapshot will show the trend.');
   const a=history.map(row=>row.data[k]),lo=Math.min(...a),hi=Math.max(...a);
-  return `<svg class="chart" viewBox="0 0 400 80" role="img" aria-label="${k} range ${lo} to ${hi}"><polyline fill="none" stroke="#087866" stroke-width="3" points="${a.map((v,i)=>[5+390*i/(a.length-1),72-(v-lo)*64/Math.max(1,hi-lo)].join(',')).join(' ')}"/></svg><p>${dt(history[0].ts)} → ${dt(history.at(-1).ts)} · ${a[0]} → ${a.at(-1)}</p>`;
+  return `<svg class="chart" viewBox="0 0 400 80" role="img" aria-label="${k} range ${lo} to ${hi}"><polyline fill="none" stroke="var(--accent)" stroke-width="3" points="${a.map((v,i)=>[5+390*i/(a.length-1),72-(v-lo)*64/Math.max(1,hi-lo)].join(',')).join(' ')}"/></svg><p>${dt(history[0].ts)} → ${dt(history.at(-1).ts)} · ${a[0]} → ${a.at(-1)}</p>`;
  };
  return heading('Growth','Private recommendations based on the sampled profile. Changes do not prove causation.')+
  `<div class="kpis">${kpi('Followers',m.followers??'–','Profile snapshot','Growth')}${kpi('Stars',m.stars??'–','Tracked projects','Discovery')}${kpi('Merged',m.merged??0,'Tracked contributions','Tasks')}${kpi('Drafts',state.drafts.length,'Local only','Approvals')}</div>
@@ -129,7 +130,13 @@ function render(){
  const views={Overview:overview,Discovery:discovery,Tasks:tasks,Growth:growth,Settings:settings,Memory:memory,
   Approvals:()=>heading('Approvals','Decisions bind to the exact content shown. Approval alone sends nothing.')+panel('All proposals',reviews(s.actions)),
   Activity:()=>heading('Activity','Recent events, notifications and inference usage.')+'<div class="stack">'+panel('Inference',s.usage.map(x=>item(x.model,x.calls+' calls · '+x.hits+' cache hits · '+x.tokens+' reported tokens')).join('')||empty('No AI calls recorded.'))+panel('Event log',events(140))+'</div>'};
- $('#view').innerHTML=views[page]();
+ const view=$('#view'),hero=view.querySelector?.('.localHero canvas');
+ view.innerHTML=views[page]();
+ const canvas=view.querySelector?.('.localHero canvas');
+ if(canvas){
+  if(hero)canvas.replaceWith(hero);
+  else window.harborWorld.observe(canvas);
+ }
 }
 async function refresh(force=true){
  if(!key)return;
@@ -174,7 +181,9 @@ async function run(cmd,id){
   const j=await api('job/'+id);
   return modal('Task '+id+' · '+j.stage,(j.state==='failed'?button('Retry','retry',id):'')+pre(j.error||j.result.summary||j.stage)+'<h3>Checkpoint</h3>'+pre(j.checkpoint)+'<details><summary>Issue and snapshot</summary>'+pre(j.data)+'</details>');
  }
- if(cmd==='issue'){const i=state.opportunities[Number(id)];return modal(i.title,pre('https://github.com/'+i.repo+'/issues/'+i.number)+pre(i.screening||'Check contribution policy, linked PRs and language support.')+pre(i));}
+ if(cmd==='issue'){const i=state.opportunities[Number(id)];
+  const url='https://github.com/'+i.repo+'/issues/'+i.number;
+  return modal(i.title,(state.sealed?pre(url):'<a class="btn" target="_blank" rel="noreferrer" href="'+esc(url)+'">Open on GitHub</a>')+pre(i.screening||'Check contribution policy, linked PRs and language support.')+pre(i));}
  if(cmd==='action')return openAction(id);
  if(cmd==='patch')return download('issue-'+active.payload.number+'.patch',active.payload.patch);
  if(cmd==='text')return download('draft.txt',active.payload.body);

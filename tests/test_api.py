@@ -37,6 +37,9 @@ class TestApi(Workspace):
         self.assertIn("frame-ancestors 'none'",self.c.get('/').headers['content-security-policy'])
         self.assertEqual(self.c.get('/app.js').status_code,200)
         self.assertEqual(self.c.get('/style.css').status_code,200)
+        for path in ('/world.js','/world.css','/fonts/rajdhani.ttf','/fonts/pressstart2p.ttf'):
+            self.assertEqual(self.c.get(path).status_code,200)
+        self.assertEqual(self.c.get('/fonts/dashboard.key').status_code,401)
 
     def test_worker_key_separation(self):
         auth={'Authorization':'Bearer '+secret_file(self.db.root,'cloud.key')}
