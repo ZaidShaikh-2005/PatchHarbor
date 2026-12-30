@@ -29,7 +29,7 @@ function accountHeader(){
  a.title=account?'Dashboard · '+account.login:'Login with GitHub';
 }
 const loginActions=()=>`<div class="cloud-actions">${configured?' <a class="btn primary" href="/auth/github" target="_top">'+icon('github')+' Login with GitHub</a>':serverLive?'<p class="muted">'+tr('GitHub login is waiting for the site owner to finish registration.','GitHub registration abhi pending hai.')+'</p>':'<p>Cloud services unavailable. You can still use guest mode.</p>'}
- ${serverLive&&!account?'<a class="btn" target="_top" href="/signin-with-chatgpt?return_to=%2F%23dashboard">Sign in with ChatGPT</a>':''}</div>`;
+ ${serverLive&&!account?`<a class="btn" target="_top" href="${location.hostname.endsWith('.vercel.app')?'https://patchharbor-zaid.fancythistle128.chatgpt.site':''}/signin-with-chatgpt?return_to=%2F%23dashboard">Sign in with ChatGPT</a>`:''}</div>`;
 let repoAccess=null,accessPromise=null;
 async function checkRepoAccess(force=false){
  if(!account?.github)return;
@@ -190,7 +190,7 @@ async function verifyTarget(p,force=false){
  const box=$('#targetStatus');
  if(!box||p!==proposal)return;
  const checkbox=$('#reviewOK'),button=$('[data-cloud=submit]');
- checkbox.disabled=true;checkbox.checked=!!p.auto;button.disabled=true;
+ if(checkbox){checkbox.disabled=true;checkbox.checked=false}button.disabled=true;
  box.textContent=tr('Checking PR permissions…','PR permissions check ho rahi hain…');
  await checkRepoAccess(force);
  if(box!==$('#targetStatus')||p!==proposal)return;
@@ -198,12 +198,11 @@ async function verifyTarget(p,force=false){
  const allowed=repoAccess?.repos.includes(target);
  if(allowed){
   box.innerHTML='<strong class="connected">PR access verified · '+esc(target)+'</strong>';
-  checkbox.disabled=false;if(p.auto)button.disabled=false;return;
+  if(checkbox)checkbox.disabled=false;if(p.auto)button.disabled=false;return;
  }
  const indeterminate=['partial','error'].includes(repoAccess?.status);
- if(p.auto&&indeterminate)button.disabled=false;
- checkbox.disabled=!indeterminate;
- const message=indeterminate?tr('Access could not be confirmed here. It will be checked before creating a branch.','Access confirm nahi hua. Branch banane se pehle dobara check hoga.'):
+ if(checkbox)checkbox.disabled=true;
+ const message=indeterminate?tr('Check access again before approving this proposal.','Approve karne se pehle access dobara check karo.'):
   tr('Select this public repository on GitHub to enable submission.','PR bhejne ke liye GitHub par ye public repo select karo.');
  box.innerHTML='<p>'+message+'</p><div class="row">'+
   external(repoAccess?.manage||account.install,target,'btn')+'<button data-cloud="recheck">'+tr('Check again','Dobara check karo')+'</button></div>';
@@ -226,7 +225,7 @@ function previewProposal(p){
  ${ready?`<p>${tr('The patch has not been executed or tested. Approval creates a public branch, commit and pull request as you. Repository workflows may run. No auto-merge.','Patch test nahi hua. Approval par tumhare naam se public branch, commit aur PR banega. Repo workflows chal sakte hain. Auto-merge band hai.')}</p>
  ${p.repo!==target?`<p>${external('https://github.com/'+p.repo+'/fork','Create your fork first')} · ${tr('Keep the original name.','Original naam rakho.')}</p>`:''}
  <div id="targetStatus" aria-live="polite"></div>
- ${p.auto?`<p class="small">${tr('By clicking approve, you confirm you reviewed the diff and project contribution rules and authorize this exact public PR.','Approve par click karne ka matlab: tumne diff aur project rules check kiye aur isi public PR ko authorize kiya.')}</p><input id="reviewOK" type="checkbox" checked hidden disabled>`:`<label class="confirm"><input id="reviewOK" type="checkbox" disabled>${tr('I reviewed this diff, checked the project rules and approve this exact public pull request.','Maine diff aur project rules check kiye hain. Main isi public PR ko approve karta hoon.')}</label>`}
+ ${p.auto?`<p class="small">${tr('By clicking approve, you confirm you reviewed the diff and project contribution rules and authorize this exact public PR.','Approve par click karne ka matlab: tumne diff aur project rules check kiye aur isi public PR ko authorize kiya.')}</p>`:`<label class="confirm"><input id="reviewOK" type="checkbox" disabled>${tr('I reviewed this diff, checked the project rules and approve this exact public pull request.','Maine diff aur project rules check kiye hain. Main isi public PR ko approve karta hoon.')}</label>`}
  <button class="primary" data-cloud="submit" disabled>${tr('Approve & submit PR','Approve karke PR bhejo')}</button>`:''}
  ${['review','blocked'].includes(p.stage)?'<button data-cloud="discard">Discard proposal</button>':''}`;
  modal(tr('Review change','Change check karo'),body);
@@ -277,7 +276,7 @@ document.addEventListener('click',async e=>{
    if(dialogNumber===dialogId&&$('dialog').open)previewProposal(p);else toast('Proposal ready in Dashboard.');
    await reloadBoard();if(page==='dashboard')render();return;
   }
-  if(action==='submit'&&$('#reviewOK')?.checked){
+  if(action==='submit'&&(proposal?.auto===true||$('#reviewOK')?.checked)){
    b.textContent='Submitting…';
    const {id,approval,repo}=proposal;
    const result=await cloud('submit',{id,approval,confirm:true,target:account.login+'/'+repo.split('/')[1]});

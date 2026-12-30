@@ -74,8 +74,8 @@ async function identity(req,env){
  if(id&&req.headers.has('oai-authenticated-user-email'))return {account:'site:'+await digest(id),login:'ChatGPT',github:false};
  return null;
 }
-async function flow(env,kind,sid=''){
- const data={kind,sid,state:random(),verifier:random()+random(),end:now()+1200};
+async function flow(env,kind,sid='',viaVercel=false){
+ const data={kind,sid,state:(viaVercel?'vc.':'')+random(),verifier:random()+random(),end:now()+1200};
  return {...data,cookie:cookie('flow',await cipher(env,'flow',data),1200)};
 }
 async function verifyFlow(req,env,url,kind,sid=''){
@@ -86,13 +86,28 @@ async function verifyFlow(req,env,url,kind,sid=''){
  return f;
 }
 function escapeHTML(x){return String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')}
-function notice(title,body){
+function notice(title,body,status=200){
  return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>PatchHarbor</title><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/world.css"><link rel="stylesheet" href="/cloud.css"><script defer src="/world.js"></script></head>
- <body><main class="gateway panel"><div class="brand"></div><h1>${escapeHTML(title)}</h1>${body}<a href="/#dashboard">Return to PatchHarbor</a></main></body></html>`,{headers:{'content-type':'text/html;charset=utf-8','content-security-policy':"default-src 'self'; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'"}});
+ <body><main class="gateway panel"><div class="brand"></div><h1>${escapeHTML(title)}</h1>${body}<a href="/#dashboard">Return to PatchHarbor</a></main></body></html>`,{status,headers:{'content-type':'text/html;charset=utf-8','content-security-policy':"default-src 'self'; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'"}});
 }
 async function auth(req,env,url){
  const path=url.pathname,origin=env.PH_ORIGIN;
  const app=await config(env);
+ const viaVercel=req.headers.get('x-patchharbor-frontend')==='vercel';
+ const state=url.searchParams.get('state')||'';
+ const callback=path==='/auth/authorized'||path==='/auth/model';
+ const returningToVercel=callback&&/^vc\.[a-zA-Z0-9_-]{43}$/.test(state);
+ if(viaVercel||returningToVercel){
+  check(/^https:\/\/[a-z0-9-]+\.vercel\.app$/.test(env.PH_VERCEL_ORIGIN||''),'Use the main dashboard until this deployment is connected.',503);
+  if(returningToVercel&&!viaVercel){
+   // GitHub returns to the original registered URL. Relay only that flow to the fixed production host.
+   // The PKCE verifier and flow cookie stay on Vercel. No session ID or provider token in the URL.
+   const code=url.searchParams.get('code');
+   check(/^[a-zA-Z0-9_.-]{4,512}$/.test(code||''),'Authorization cancelled or incomplete.');
+   return redirect(env.PH_VERCEL_ORIGIN+path+'?'+new URLSearchParams({state,code}));
+  }
+  check(!callback||returningToVercel,'Start sign-in from this dashboard again.',403);
+ }
  if(path==='/setup/github'){
   if(app)return notice('GitHub is connected','<p>App registration is complete. Each visitor can authorize their own account.</p><a class="btn primary" href="/auth/github">Login with GitHub</a>');
   const f=await flow(env,'register');
@@ -120,7 +135,7 @@ async function auth(req,env,url){
   if(!app)return notice('Registration pending','<p>The site owner must finish GitHub registration. You can still browse issues, or use the ChatGPT sign-in option for cloud bookmarks.</p>');
   const redirect_uri=origin+'/auth/authorized';
   if(path==='/auth/github'){
-   const f=await flow(env,'github');
+   const f=await flow(env,'github','',viaVercel);
    return redirect('https://github.com/login/oauth/authorize?'+new URLSearchParams({client_id:app.id,redirect_uri,state:f.state,code_challenge:await digest(f.verifier),code_challenge_method:'S256'}),f.cookie);
   }
   const f=await verifyFlow(req,env,url,'github');
@@ -137,8 +152,8 @@ async function auth(req,env,url){
  const u=await identity(req,env);
  check(u?.github,'Sign in with GitHub first.',401);
  if(path==='/auth/ai'){
-  const f=await flow(env,'ai',u.sid);
-  return redirect('https://openrouter.ai/auth?'+new URLSearchParams({callback_url:origin+'/auth/model',state:f.state,code_challenge:await digest(f.verifier),code_challenge_method:'S256',key_label:'PatchHarbor',expiration:'1-day'}),f.cookie);
+  const f=await flow(env,'ai',u.sid,viaVercel);
+  return redirect('https://openrouter.ai/auth?'+new URLSearchParams({callback_url:(viaVercel?env.PH_VERCEL_ORIGIN:origin)+'/auth/model',state:f.state,code_challenge:await digest(f.verifier),code_challenge_method:'S256',key_label:'PatchHarbor',expiration:'1-day'}),f.cookie);
  }
  if(path==='/auth/model'){
   const f=await verifyFlow(req,env,url,'ai',u.sid);
@@ -264,7 +279,7 @@ export default {
   catch(e){
    const msg=e instanceof Problem?e.message:'Service unavailable. Please try again.';
    const status=e instanceof Problem?e.status:503;
-   response=new URL(req.url).pathname.startsWith('/api/')?Response.json({error:msg},{status}):notice('Connection incomplete','<p>'+escapeHTML(msg)+'</p>');
+   response=new URL(req.url).pathname.startsWith('/api/')?Response.json({error:msg},{status}):notice('Connection incomplete','<p>'+escapeHTML(msg)+'</p>',status);
   }
   for(const [k,v] of Object.entries(noStore))response.headers.set(k,v);
   return response;

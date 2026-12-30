@@ -2,7 +2,7 @@
 
 **Find a small bug. Reproduce it. Review the evidence.**
 
-[Open PatchHarbor online](https://patchharbor-zaid.fancythistle128.chatgpt.site/) · [Windows setup](docs/WINDOWS.md) · [Usage guide](docs/WEB.md)
+[Open PatchHarbor online](https://patchharbor-zaid.vercel.app/) · [Windows setup](docs/WINDOWS.md) · [Usage guide](docs/WEB.md)
 
 PatchHarbor combines a public cloud dashboard with a self-hosted workbench for open-source contributors. It scans GitHub, ranks opportunities, records test results and keeps suggested changes in a private queue. It can run offline with a synthetic repository, or use a local coding model for a real workspace.
 
@@ -14,9 +14,9 @@ Sign in to the cloud dashboard. Autopilot is on by default and scans immediately
 
 ## Use it in your browser
 
-Open [Discover](https://patchharbor-zaid.fancythistle128.chatgpt.site/#discover), choose a language and label, then press **Run scan**. Open an issue to see the description, save a note or visit GitHub. **Saved** keeps guest bookmarks on this device and syncs signed-in bookmarks to a personal cloud account. **Review** reads a local Git diff. **Growth** looks up public profile statistics. Switch between English and Hinglish and choose one of four themes in the header.
+Open [Discover](https://patchharbor-zaid.vercel.app/#discover), choose a language and label, then press **Run scan**. Open an issue to see the description, save a note or visit GitHub. **Saved** keeps guest bookmarks on this device and syncs signed-in bookmarks to a personal cloud account. **Review** reads a local Git diff. **Growth** looks up public profile statistics. Switch between English and Hinglish and choose one of four themes in the header.
 
-[Open your cloud dashboard](https://patchharbor-zaid.fancythistle128.chatgpt.site/#dashboard). Choose **Login with GitHub** and paste an open, unassigned public issue URL. Choose **Basic Free** for a clearly specified documentation typo or text correction without an AI account or API key. Choose **Advanced AI** and connect OpenRouter for model-assisted fixes within free-model limits. **Generate fix** prepares a single-file proposal. Review the exact change, branch and PR text before choosing **Approve & submit PR**. This creates a public branch and pull request when GitHub allows it. The web agent does not run tests or merge changes.
+[Open your cloud dashboard](https://patchharbor-zaid.vercel.app/#dashboard). Choose **Login with GitHub** and paste an open, unassigned public issue URL. Choose **Basic Free** for a clearly specified documentation typo or text correction without an AI account or API key. Choose **Advanced AI** and connect OpenRouter for model-assisted fixes within free-model limits. **Generate fix** prepares a single-file proposal. Review the exact change, branch and PR text before choosing **Approve & submit PR**. This creates a public branch and pull request when GitHub allows it. The web agent does not run tests or merge changes.
 
 Discovery remains available to guests. Keep the private dashboard key on your PC. Use the Python agent locally for background jobs and isolated tests. See [cloud setup and limits](docs/CLOUD.md).
 
