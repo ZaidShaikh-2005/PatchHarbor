@@ -4,13 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PatchHarbor • GitHub issue explorer</title>
-<meta name="description" content="Discover open GitHub issues, organize a contribution queue and review patches in your browser.">
+<meta name="description" content="Discover open GitHub issues, organize a contribution queue and prepare AI-assisted pull requests.">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://api.github.com; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <link rel="icon" href="mark.svg">
 <link rel="stylesheet" href="world.css">
 <link rel="stylesheet" href="explorer.css">
+<link rel="stylesheet" href="cloud.css">
 <script src="world.js" defer></script>
+<script src="cloud.js" defer></script>
 <script src="explorer.js" defer></script>
 </head>
 <body>
@@ -19,6 +21,7 @@
   <a class="brand" href="#discover" aria-label="PatchHarbor home"></a>
   <nav aria-label="Workspace"></nav>
   <div class="controls">
+   <a class="accountButton btn" href="#dashboard" id="accountButton">Dashboard</a>
    <select id="language" aria-label="Interface language"><option value="en">English</option><option value="hi">Hinglish</option></select>
    <label class="palette"></label>
    <button data-action="guide" class="square" aria-label="How to use" title="How to use" data-icon="guide"></button>

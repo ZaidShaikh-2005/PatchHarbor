@@ -4,17 +4,19 @@
 
 [Open PatchHarbor online](https://patchharbor-zaid.fancythistle128.chatgpt.site/) · [Windows setup](docs/WINDOWS.md) · [Usage guide](docs/WEB.md)
 
-PatchHarbor is a self-hosted workbench for open-source contributors. It scans GitHub, ranks opportunities, records test results and keeps suggested changes in a private queue. It can run offline with a synthetic repository, or use a local coding model for a real workspace.
+PatchHarbor combines a public cloud dashboard with a self-hosted workbench for open-source contributors. It scans GitHub, ranks opportunities, records test results and keeps suggested changes in a private queue. It can run offline with a synthetic repository, or use a local coding model for a real workspace.
 
-**v0.2.0-rc.1** · Python 3.11+ · MIT · Read-only GitHub access
+**v0.2.0-rc.1** · Python 3.11+ · MIT · Read-only desktop agent · Approval-based web submissions
 
 ## Use it in your browser
 
-Open [Discover](https://patchharbor-zaid.fancythistle128.chatgpt.site/#discover), choose a language and label, then press **Run scan**. Open an issue to see the description, save a note or visit GitHub. **Saved** stays in the current browser. **Review** reads a local Git diff. **Growth** looks up public profile statistics. Switch between English and Hinglish and choose one of four themes in the header.
+Open [Discover](https://patchharbor-zaid.fancythistle128.chatgpt.site/#discover), choose a language and label, then press **Run scan**. Open an issue to see the description, save a note or visit GitHub. **Saved** keeps guest bookmarks on this device and syncs signed-in bookmarks to a personal cloud account. **Review** reads a local Git diff. **Growth** looks up public profile statistics. Switch between English and Hinglish and choose one of four themes in the header.
 
-The public site uses anonymous GitHub reads. Keep the private dashboard key on your PC. Run the Python agent locally for background jobs, isolated tests, patch generation and approvals.
+[Open your cloud dashboard](https://patchharbor-zaid.fancythistle128.chatgpt.site/#dashboard). Once the site owner completes GitHub App registration, choose **Login with GitHub**, connect OpenRouter, and paste an open issue URL. **Generate fix** prepares a single-file proposal. Review the exact change, branch and PR text before choosing **Approve & submit PR**. This creates a public branch and pull request when GitHub allows it. The web agent does not run tests or merge changes.
 
-## What you can do
+Discovery remains available to guests. Keep the private dashboard key on your PC. Use the Python agent locally for background jobs and isolated tests. See [cloud setup and limits](docs/CLOUD.md).
+
+## What the desktop agent can do
 
 - Explore unassigned issues and inspect contribution policies. Incomplete checks remain manual.
 - Run small Python unittest projects in a restricted sandbox. Compare a failing regression with the patched result.
@@ -22,7 +24,7 @@ The public site uses anonymous GitHub reads. Keep the private dashboard key on y
 - Run work in the background, retain progress across process restarts and optionally route eligible public jobs to another worker.
 - Review profile recommendations, changes in sampled project stars and private draft announcements. Every draft identifies the project owner.
 
-This release has **no live write path**. It does not post, star, follow, create pull requests or change your repositories. GitHub discovery and GitHub authentication are separate. Public mode works without an account token.
+The Python agent has **no live write path**. It does not post, star, follow, create pull requests or change your repositories. GitHub discovery and GitHub authentication are separate. Public mode works without an account token.
 
 ## Start with an offline example
 

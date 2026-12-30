@@ -1,0 +1,27 @@
+# Operating the PatchHarbor cloud workspace
+
+The public explorer and the Worker share the same client. The web dashboard is independent of the Python agent. Never publish a local controller, its database, its dashboard key or its model server.
+
+## Build
+
+Use Node 24 and Python 3.11 or newer. Run `node --test tests/cloud.test.mjs` and `node cloud/build.mjs` from the repository root. The second command embeds only the allowlisted public files in `dist/server/index.js`. It also copies the ordered schema into `dist/drizzle`. Deploy this module as a Worker with a D1 binding named `DB`. Apply the SQL migrations in order before accepting traffic. Do not serve the build directory as a static website.
+
+The hosted build uses the existing Site project ID with `"d1": "DB"` and no static directory setting. For another host, apply its own routing, migrations and secret management. Only enable the optional ChatGPT sign-in flow on a host that verifies identity and strips client-supplied identity headers. Remove the native fallback before hosting elsewhere.
+
+## Configure
+
+- Set `PH_ORIGIN` to the canonical HTTPS origin without a trailing slash, and `PH_OWNER_ID` to the owner's numeric GitHub account ID.
+- Store `PH_VAULT` as a runtime secret containing 32 random bytes encoded as 64 lowercase hexadecimal characters. Never commit it. Changing it without migrating encrypted rows invalidates stored authorizations.
+- As the intended owner, register the GitHub App using the site's one-time registration flow. GitHub verifies the account. The Worker accepts only the configured owner ID and origin. It retains the client ID, app slug and encrypted client secret and discards the manifest private key. Alternatively a deployment can provide `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and `GITHUB_APP_SLUG` as runtime configuration for its own registered GitHub App. The callback is `/auth/authorized`.
+- The app requests issue reads, contents writes and pull-request writes. Install only on the specific public repositories you intend to use. Never grant blanket organization access. Installation and user authorization are separate steps.
+- Visitors can connect OpenRouter through PKCE. The Worker requests a one-day expiry by default and routes requests only to `openrouter/free`. Each person controls their key and can revoke it in OpenRouter. Sign-out clears the server session. Disconnecting AI removes its encrypted credential from that session. Neither action revokes an authorization at the provider.
+
+## Data and limits
+
+Guest browsing uses GitHub's public API. Account records use the authenticated provider's stable ID and are isolated by provider. Bookmarks, notes and proposals persist in D1 until removed. Submitted records retain the GitHub link. The site operator can access database records. Keep secrets and personal data out of notes. GitHub and OpenRouter credentials are encrypted separately. Sign-in lasts at most eight hours. Expired rows are cleaned on subsequent GitHub sign-ins.
+
+The agent is request-driven. An explicit generation request reads the current public issue, screens contribution files, selects up to four ordinary text files of at most 16 KB each and sends at most 24 KB of source plus bounded issue text to the provider. It requires one exact replacement and rejects uncertain or oversized edits. Policy checks are heuristic. The server never runs repository code or model output. No test success is implied.
+
+A proposal expires after 24 hours. The submit endpoint checks the signed-in account, request origin, proposal fingerprint, target, issue state and base commit. It claims one submission atomically, creates a new branch on the owner's repo or existing direct fork, then requests a public PR. GitHub policies may still deny an operation, including across forks. No background posting, force pushes, automatic retries or merges are supported. A partial failure can leave Git objects or a branch. Check the branch and PR list before retrying.
+
+Tests run against an in-memory SQLite database with simulated providers and never create a real PR. Verify a hosted integration only with an explicitly authorized test repository and a reviewed change.

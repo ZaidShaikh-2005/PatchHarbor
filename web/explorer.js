@@ -50,11 +50,11 @@ function showGuide(){
   <h3>${tr('Find your first issue','Pehla issue dhoondo')}</h3>
   <ol><li>${tr('In Discover, choose a language and label. Leave the repository blank to search across GitHub.','Discover mein language aur label chuno. Sabhi repos ke liye repository box khaali rakho.')}</li>
   <li>${tr('Run scan checks public, unassigned issues. Open a title to read the report and check the project rules on GitHub.','Run scan dabao. Kisi issue ka title kholo aur GitHub par project ke rules check karo.')}</li>
-  <li>${tr('Use the bookmark or add a note to keep the issue in Saved on this browser. Review opens a local diff without running code.','Bookmark dabao ya note likho. Saved mein issue isi browser par rahega. Review mein apni patch file dekh sakte ho.')}</li></ol>
+  <li>${tr('Bookmarks sync to your cloud account while signed in. Guest bookmarks stay on this device. In Dashboard, connect GitHub and OpenRouter. Open an issue and choose AI fix. Review the proposal before approving a public pull request.','Login ke baad bookmarks cloud mein save hote hain. Dashboard mein GitHub aur OpenRouter connect karo. Issue kholkar AI fix dabao. Public PR approve karne se pehle diff padho.')}</li></ol>
   <h3>${tr('Run the private agent on Windows','Windows par private agent chalao')}</h3>
   <p>${tr('Install Git and Python 3.12. Extract the ZIP, run Setup-Windows.cmd and enter your GitHub username. Setup downloads a local model. Keep about 2 GB free.','Git aur Python 3.12 install karo. ZIP extract karke Setup-Windows.cmd chalao aur GitHub username daalo. Model download ke liye lagbhag 2 GB khaali rakho.')}</p>
   <p>${tr('Paste the key only at http://127.0.0.1:8765 on your PC. Start the agent if stopped. Use Discovery, Tasks and Approvals there. Linux containers and a local python:3.12-slim image are required for isolated Windows tests.','Key sirf apne PC par http://127.0.0.1:8765 mein paste karo. Ruka ho toh Start agent dabao. Discovery, Tasks aur Approvals wahin milenge. Tests ke liye Docker Linux aur local python:3.12-slim image chahiye.')}</p>
-  <p>${tr('The web queue stays separate. This site never posts comments or pull requests.','Web queue alag hai. Ye site koi comment ya PR post nahi karti.')}</p>
+  <p>${tr('The web queue is separate. Only the approval button can submit a pull request.','Web queue alag hai. Approval dabane par hi pull request jayegi.')}</p>
   <div class="row">${external(project+'/archive/refs/heads/main.zip','Download ZIP','btn primary')}${external(project+'/blob/main/docs/WINDOWS.md','Windows guide','btn')}${external(project,'GitHub','btn')}</div>`)
 }
 async function github(path){
@@ -70,19 +70,21 @@ function explain(err){
   return err.name==='TypeError'||err.name==='TimeoutError'?tr('GitHub could not be reached. Check your connection and retry.','GitHub se connection nahi hua. Internet check karke dobara try karo.'):err.message;
 }
 function render(){
-  page=['saved','review','growth'].includes(location.hash.slice(1))?location.hash.slice(1):'discover';
+  page=['saved','review','growth','dashboard'].includes(location.hash.slice(1))?location.hash.slice(1):'discover';
   const pages={
     discover:[tr('Discover','Dhoondo'),tr('Issue explorer','Issue dhoondo'),tr('Find open GitHub issues that match your skills.','Apni skills ke hisaab se open GitHub issues dhoondo.')],
     saved:[tr('Saved','Saved'),tr('Saved issues','Saved issues'),tr('Pick up where you left off with bookmarks and notes.','Bookmarks aur notes se kaam aage badhao.')],
     review:[tr('Review','Review'),tr('Patch review','Patch dekho'),tr('Inspect a Git diff on this device. Files stay in this tab.','Git diff yahin dekho. File is tab se bahar nahi jayegi.')],
+    dashboard:[tr('Dashboard','Dashboard'),tr('My workspace','Mera workspace'),tr('Cloud bookmarks, suggested fixes and pull requests.','Cloud bookmarks, fixes aur pull requests.')],
     growth:['Growth',tr('Profile stats','Profile dekho'),tr('Check a public profile and its most recently updated projects.','Public profile aur recently updated projects dekho.')]
   };
   document.documentElement.lang=hinglish?'hi-Latn':'en';
-  $('nav').innerHTML=Object.entries(pages).map(([id,[label]])=>`<a href="#${id}" ${page===id?'aria-current="page"':''}>${icon(id)}${label}</a>`).join('');
+  $('nav').innerHTML=Object.entries(pages).filter(([id])=>id!=='dashboard').map(([id,[label]])=>`<a href="#${id}" ${page===id?'aria-current="page"':''}>${icon(id)}${label}</a>`).join('');
   $('#title').textContent=pages[page][1];$('#lead').textContent=pages[page][2];
-  $('#context').innerHTML=page==='review'||page==='saved'?icon('pc')+' '+tr('This browser','Isi browser mein'):icon('github')+' GitHub &nbsp;·&nbsp; '+tr('Read only','Read only');
-  $('#privacy').textContent=tr('Notes and bookmarks stay in this browser.','Notes aur bookmarks isi browser mein rahenge.');
-  $('#workspace').innerHTML=page==='growth'?growth():page==='review'?review():explorer();
+  $('#context').innerHTML=page==='dashboard'||(page==='saved'&&account)?icon('github')+' '+(account?esc(account.login):'PatchHarbor'):page==='review'||page==='saved'?icon('pc')+' '+tr('This browser','Isi browser mein'):icon('github')+' GitHub &nbsp;·&nbsp; '+tr('Read only','Read only');
+  $('#privacy').textContent=account?tr('Bookmarks and notes sync to your cloud account.','Bookmarks aur notes cloud mein sync hote hain.'):tr('Notes and bookmarks stay in this browser.','Notes aur bookmarks isi browser mein rahenge.');
+  accountHeader();
+  $('#workspace').innerHTML=page==='dashboard'?dashboard():page==='growth'?growth():page==='review'?review():explorer();
   if(page==='discover'||page==='saved')list();
   if(page==='review'&&patchText)showPatch();
 }
@@ -131,7 +133,7 @@ function list(){
  visible=(discover?items:saved).filter(i=>[key(i),i.title,i.note,...i.labels].join(' ').toLowerCase().includes(q));
  visible.sort((a,b)=>sort==='quiet'?a.comments-b.comments:sort==='repo'?a.repo.localeCompare(b.repo):Date.parse(b.updated)-Date.parse(a.updated));
  $('#count').textContent=visible.length;
- $('#status').innerHTML=icon(discover?'clock':'saved')+esc(discover?(loading?tr('Scanning public GitHub issues…','GitHub scan ho raha hai…'):source):tr('Saved on this browser','Isi browser par saved'));
+ $('#status').innerHTML=icon(discover?'clock':'saved')+esc(discover?(loading?tr('Scanning public GitHub issues…','GitHub scan ho raha hai…'):source):(account?tr('Saved to your account','Account mein saved'):tr('Saved on this browser','Isi browser par saved')));
  $('#error').hidden=!discover||!warning;
  $('#error').textContent=warning;
  document.querySelectorAll('.scan').forEach(b=>{b.disabled=loading;b.innerHTML=icon('scan')+(loading?tr('Scanning…','Scan chal raha hai…'):tr('Run scan','Scan karo'))});
@@ -158,15 +160,16 @@ async function scan(){
    warning=explain(e)+' '+tr('Previous results are unchanged.','Pichhle results dikh rahe hain.');
  }finally{loading=false;list()}
 }
-function persist(next){
+async function persist(next, item, remove=false){
+ if(account)return cloudBookmark(next,item,remove);
  try{localStorage.setItem('ph:queue',JSON.stringify(next));saved=next;list();return true}
  catch{alert(tr('Browser storage is full or disabled. Changes were not saved.','Browser storage full ya band hai. Save nahi hua.'));return false}
 }
-function bookmark(i){
+async function bookmark(i){
  if(saved.some(s=>key(s)===key(i))){
    if(saved.find(s=>key(s)===key(i)).note&&!confirm(tr('Remove this issue and its note?','Issue aur note hata dein?')))return;
-   if(persist(saved.filter(s=>key(s)!==key(i))))toast(tr('Bookmark removed','Bookmark hata diya'));
- }else if(persist([i,...saved]))toast(tr('Added to Saved','Saved mein add ho gaya'));
+   if(await persist(saved.filter(s=>key(s)!==key(i)),i,true))toast(tr('Bookmark removed','Bookmark hata diya'));
+ }else if(await persist([i,...saved],i))toast(tr('Added to Saved','Saved mein add ho gaya'));
 }
 async function detail(i){
  openItem=i;
@@ -174,8 +177,8 @@ async function detail(i){
  modal(i.title,`<div class="meta">${external(url(i),key(i))} • ${esc(stamp(i.updated))}</div>
  <p>${tr('Check the latest discussion and contribution rules before starting.','Shuru karne se pehle latest discussion aur contribution rules dekho.')}</p>
  <pre id="issueText"></pre>
- <label class="field">${tr('Personal note','Apna note')}<textarea id="note" maxlength="4000" placeholder="${tr('Reproduction steps, ideas or questions…','Steps ya ideas likho…')}">${esc(note)}</textarea></label>
- <div class="row"><button class="primary" data-action="note">${icon('saved')}${tr('Save issue & note','Issue aur note save karo')}</button>${external(url(i),'Open on GitHub','btn')}</div>`);
+ <label class="field">${account?tr('Personal note · cloud','Apna note · cloud'):tr('Personal note · this browser','Apna note · browser')}<textarea id="note" maxlength="4000" placeholder="${tr('Reproduction steps, ideas or questions…','Steps ya ideas likho…')}">${esc(note)}</textarea></label>
+ <div class="row"><button class="primary" data-action="note">${icon('saved')}${tr('Save issue & note','Issue aur note save karo')}</button>${external(url(i),'Open on GitHub','btn')}<button data-cloud="solve">${icon('review')} ${tr('AI fix','AI fix banao')}</button></div>`);
  const id=dialogId;
  let body=i.body;
  if(body===undefined){
@@ -228,7 +231,7 @@ async function profile(){
    publicRepos.map(r=>`<div class="project"><div class="line">${external('https://github.com/'+r.full_name,r.name)}<span>★ ${Number(r.stargazers_count)}</span></div><p>${esc(r.description||r.language||'')}</p></div>`).join('');
  }catch(e){el.textContent=explain(e)}finally{b.disabled=false}
 }
-document.addEventListener('click',e=>{
+document.addEventListener('click',async e=>{
  const b=e.target.closest('[data-action]');if(!b)return;
  const i=visible[Number(b.dataset.index)];
  switch(b.dataset.action){
@@ -241,8 +244,8 @@ document.addEventListener('click',e=>{
  case 'save':bookmark(i);break;
  case 'detail':detail(i);break;
  case 'note':
-   if(persist([{...openItem,note:$('#note').value.trim()},...saved.filter(r=>key(r)!==key(openItem))])){
-    $('dialog').close();toast(tr('Saved in this browser','Is browser mein save ho gaya'));
+   if(await persist([{...openItem,note:$('#note').value.trim()},...saved.filter(r=>key(r)!==key(openItem))],{...openItem,note:$('#note').value.trim()})){
+    $('dialog').close();toast(account?tr('Cloud bookmark saved','Cloud mein save hua'):tr('Saved in this browser','Is browser mein save ho gaya'));
    }break;
  case 'review':patchText=$('#pasted').value;showPatch();break;
  case 'clear':patchText='';$('#pasted').value='';$('#patch').value='';$('#diff').textContent='';break;
@@ -274,6 +277,7 @@ document.addEventListener('submit',e=>{
 });
 window.addEventListener('hashchange',()=>{search='';$('dialog').close();render();scrollTo(0,0)});
 async function start(){
+ await initCloud();
  render();
  try{
    const example=await (await fetch('./sample.json')).json();

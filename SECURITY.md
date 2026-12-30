@@ -2,10 +2,14 @@
 
 This is pre-release software. Use the sandbox for demonstrations. Keep public discovery separate from private work. A passing test suite is evidence about the specific checks run. It cannot certify arbitrary repositories as safe.
 
-## Authority
+## Online workspace
+
+The optional public Worker has its own trust boundary. See [cloud operations](docs/CLOUD.md). GitHub App user tokens are kept encrypted on the server and scoped to the authenticated session. Sessions use secure HTTP-only cookies. Guests cannot submit patches. Approval creates a public branch and pull request and can trigger repository workflows. The online model sees selected public code and issue text only after consent. Generated changes require independent review and testing.
+
+## Desktop agent authority
 
 - The default sandbox rejects live GitHub transport and credential access. Startup profiles public, github-cli and github-app enable read-only GitHub workflows. Remote AI, email, Telegram and external publication stay disabled through the supported application interfaces. Editing the source or database is a privileged act outside the threat model.
-- All UI APIs bind to loopback. The UI uses a random per-workspace bearer key, a Host allowlist, same-origin checks, a request size cap, no ambient cookies, no remote assets, explicit HTML escaping and no third-party scripts. The dashboard stores the key in tab session storage. Lock the dashboard on shared machines. An attacker already controlling the user account or browser can obtain access.
+- All desktop UI APIs bind to loopback. The UI uses a random per-workspace bearer key, a Host allowlist, same-origin checks, a request size cap, no ambient cookies, no remote assets, explicit HTML escaping and no third-party scripts. The dashboard stores the key in tab session storage. Lock the dashboard on shared machines. An attacker already controlling the user account or browser can obtain access.
 - Local and cloud workers use different bearer keys. Neither grants dashboard access. Keep the coordinator and worker endpoints behind an authenticated private tunnel. Do not expose port 8765 publicly. Rotate keys offline by securing the old state, replacing affected key files and restarting the process. Workers are trusted operators with access to eligible job data.
 - A proposal contains the exact destination, body, contents, base revision and evidence. A matching digest, unexpired approval and a separate send operation are necessary for a write. Decisions expire after 24 hours. Emergency stop revokes approved proposals, invalidates active leases and latches a lock. Reset leaves the agent stopped. Pause allows an active job to finish. Stop returns it to the queue.
 - The disabled GitHub writer uses a separate GitHub App, checks the existing owner fork and upstream base, checks for a duplicate PR and creates only a fresh branch and draft PR. Each write rechecks the stop state. No force push, PR merge, comment blast, automatic follow, star, account changes, purchases or dependency installation is implemented. Feedback revisions are local patches for the existing PR.

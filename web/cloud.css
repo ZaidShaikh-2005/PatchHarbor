@@ -1,0 +1,22 @@
+.gateway{width:min(520px,92%);padding:30px;margin:10vh auto;display:grid;gap:22px}.gateway h1{font-size:1.1rem}
+.accountButton{white-space:nowrap;font-size:1rem;padding-inline:12px}
+.cloud-start,.cloud-card,.cloud-main{display:grid;gap:14px;align-content:start;min-width:0;overflow-wrap:anywhere}
+.cloud-start{padding:clamp(20px,4vw,38px)}
+.cloud-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:15px 0}
+.cloud-job{display:flex;gap:12px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding:18px 0}
+.cloud-job h3{font-size:1.15rem;margin-bottom:6px}
+.cloud-job button{flex:none}
+.cloud-card>h3{border-top:1px solid var(--line);padding-top:15px}
+.cloud-bookmark{text-align:left;justify-content:start}
+.confirm{display:flex;gap:10px;align-items:start;margin:16px 0;cursor:pointer}
+.confirm input{width:19px;height:19px;accent-color:var(--accent);flex:none}
+.change{max-height:44vh}
+#content [data-cloud=discard]{margin:10px 0 0 6px}
+#content [role=alert]{color:var(--red)}
+#content button:disabled{cursor:not-allowed}
+#content summary{cursor:pointer;color:var(--accent)}
+@media(max-width:1220px){.top .repo-link{display:none}nav a{padding-inline:9px}}
+@media(max-width:1080px){.top .wrap{flex-wrap:wrap;padding-top:15px;gap:8px}nav{order:3;height:52px;width:100%;justify-content:space-around}nav a{flex:1;justify-content:center}}
+@media(max-width:610px){.controls .square{display:none}.accountButton{height:36px;padding:6px 9px;font-size:.93rem}.accountButton svg{display:none}.gateway h1{font-size:.95rem}.cloud-job{flex-wrap:wrap}.top .wrap{gap:4px}}
+@media(max-width:435px){.top .brand{font-size:.6rem;gap:5px}.top .anchor{width:22px}.accountButton{font-size:.88rem;padding:4px 7px}.controls{gap:4px}#language{width:78px;font-size:.86rem;height:35px;padding:0 15px 0 5px;background-position:calc(100% - 10px) 50%,calc(100% - 5px) 50%}}
+@media(max-width:372px){.accountButton span{display:none}.accountButton svg{display:block}.accountButton{width:32px}.top .brand{font-size:.58rem}}
