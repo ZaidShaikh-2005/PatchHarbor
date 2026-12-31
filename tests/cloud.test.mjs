@@ -488,3 +488,37 @@ test('one explicit approval creates a public fork at most once, reuses it and on
   assert.equal(renewals,1);
  }finally{globalThis.fetch=original}
 });
+
+test('advanced fixes use the requested branch and zoom in on a function in a large file after invalid output',async()=>{
+ const prior=globalThis.fetch;
+ const file='src/measurements/system.py', content='# padding line\n'.repeat(3000)+'def gpu_reported(row):\n    return row.memory > 0\n'+'# tail\n'.repeat(4000);
+ const issueData={...issue,number:850,title:'Check gpu_reported() in '+file,body:'- Target branch: `version_0.5.3`, never main.'};
+ let calls=0;
+ globalThis.fetch=async(url,opts)=>{
+  const path=new URL(url).pathname;
+  if(path===base+'/issues/850')return Response.json(issueData);
+  if(path===base+'/git/ref/heads/main')throw Error('Wrong branch');
+  if(path===base+'/git/ref/heads/version_0.5.3')return Response.json({object:{sha:a}});
+  if(path===base+'/git/trees/'+a)return Response.json({tree:[{type:'blob',mode:'100644',path:file,size:content.length}]});
+  if(path===base+'/contents/'+file)return Response.json({type:'file',encoding:'base64',content:btoa(content),size:content.length,sha:b});
+  if(path==='/api/v1/chat/completions'){
+   const payload=JSON.parse(opts.body);
+   assert.equal(payload.model,'openrouter/free');
+   const sent=JSON.parse(payload.messages[1].content).files[0].content;
+   assert(sent.length<=23500&&sent.includes('def gpu_reported'));
+   const edit={path:file,before:'    return row.memory > 0',after:'    return row.memory > 0 or row.util > 0',summary:'Check utilization'};
+   return Response.json({choices:[{message:{content:++calls===1?'invalid':'Proposed edit\n```json\n'+JSON.stringify(edit)+'\n```'}}]});
+  }
+  return prior(url,opts);
+ };
+ try{
+  const generate=()=>visit('bob','/api/generate',{...input,number:850,account:bob.account,mode:'ai'});
+  d.exec("DELETE FROM ph_limit WHERE action='generate'");
+  const fix=await (await generate()).json();
+  assert.equal(fix.base,'version_0.5.3');assert.equal(calls,2);
+  assert.equal(fix.content,content.replace('memory > 0','memory > 0 or row.util > 0'));
+  issueData.body='Unit file: desk/units/test.md\nComment "lease" to take it';
+  assert.match((await (await generate()).json()).error,/research assignment/);
+  assert.equal(calls,2);
+ }finally{globalThis.fetch=prior}
+});
