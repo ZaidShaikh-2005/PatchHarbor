@@ -667,6 +667,13 @@ test('Distinguish UI status labels from actual repository rules before sending p
     assert(r.error.includes(path));assert.equal(requests.length,0);
    }
   });
+  await t.test('reject permanently hidden filters with a focused retry and no saved proposal',async()=>{
+   const invisible={...one,replacement:control+'<label id="label" style="display:none"><input type="checkbox" id="filter"></label>'};
+   const r=await run({...group,edits:[invisible,two]});
+   assert.match(r.error,/stay hidden/);assert.equal(requests.length,2);
+   assert.match(requests[1].messages[0].content,/stay hidden/);
+   assert.equal(requests[1].response_format.json_schema.name,'linked_edits');
+  });
   await t.test('CLI output and command parser are both included with original numbering',async()=>{
    task.body='Add a format for '+String.fromCharCode(96)+'progress'+String.fromCharCode(96)+' in src/cli.py';
    const r=await run({path:name,summary:'Update CLI',edits:[
@@ -676,12 +683,33 @@ test('Distinguish UI status labels from actual repository rules before sending p
    assert(sent()[0].content.includes('def cmd_progress')&&sent()[0].content.includes('2004|parser.add_parser'));
    assert(r.diff.includes('@@ -2001,4 +2002,4 @@'));
   });
+  await t.test('registering a CLI flag without consuming it in the linked handler is incomplete',async()=>{
+   const replacement='s = parser.add_parser("progress")\ns.add_argument("--format")\ns.set_defaults(func=cmd_progress)';
+   const r=await run({path:name,summary:'New format',edits:[{start_line:2004,end_line:2004,replacement}]});
+   assert.match(r.error,/without using/);
+   assert.equal(requests.length,2);
+  });
   await t.test('workflow issue gets a clear explanation without reading an unrelated dependency document or calling AI',async()=>{
    task.title='[ci] Add Windows and macOS smoke jobs';
    task.body='Jobs in .github/workflows/ci.yml run on Linux. Add a matrix and update docs/DEPENDENCY_POLICY.md if needed.';
    const r=await run();
    assert.match(r.error,/GitHub Actions workflow/);
    assert.equal(requests.length,0);assert.equal(reads.length,0);
+  });
+  await t.test('block broken earlier drafts on listing, detail and approval without modifying their data',async()=>{
+   const id='j'.repeat(43),stage='review';
+   const snapshot=JSON.stringify({mode:'ai',path:'src/menu.py',repo:'alice/demo',login:'bob',approval:'abc',
+    diff:'--- a/src/menu.py\n+++ b/src/menu.py\n@@ -5,1 +5,2 @@\n+s = sub.add_parser("list")\n+    s.add_argument("--size")'});
+   d.prepare("INSERT INTO ph_fix(id,account,ticket,stage,data,created) VALUES (?,?,?,?,?,unixepoch())").run(id,'gh:91','alice/demo#451',stage,snapshot);
+   try{
+    assert.equal((await get('bob','/api/dashboard')).fixes.find(f=>f.id===id).stage,'blocked');
+    const detail=await get('bob','/api/fix/'+id);
+    assert.equal(detail.stage,'blocked');assert(!detail.approval);assert.match(detail.summary,/indentation/);
+    const res=await visit('bob','/api/submit',{id,account:bob.account,approval:'abc',confirm:true});
+    assert.equal(res.status,409);assert.match((await res.json()).error,/indentation/);
+    assert.equal(d.prepare('SELECT data FROM ph_fix WHERE id=?').get(id).data,snapshot);
+    assert.equal(posts.length,writes);
+   }finally{d.prepare('DELETE FROM ph_fix WHERE id=?').run(id)}
   });
  }finally{globalThis.fetch=prior}
 });

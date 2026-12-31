@@ -435,7 +435,9 @@ async function api(req,env,path){
   const fixes=await stmt(env,'SELECT id,ticket,stage,created,result,CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN data ELSE NULL END preview,json_extract(data,\'$.title\') title,json_extract(data,\'$.mode\') mode,json_extract(data,\'$.auto\') auto FROM ph_fix WHERE account=? AND stage!=\'discarded\' ORDER BY CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN 0 ELSE 1 END, created DESC LIMIT 30',u.account).all();
   const rows=fixes.results.map(({preview,...item})=>{
    if(!preview)return item;
-   const {repo,repoId,base,branch,sha,login,diff,body,approval,summary}=JSON.parse(preview);
+   const draft=JSON.parse(preview);
+   if(draftProblem(draft))return {...item,stage:'blocked'};
+   const {repo,repoId,base,branch,sha,login,diff,body,approval,summary}=draft;
    return {...item,repo,repoId,base,branch,sha,login,diff,body,approval,summary};
   });
   return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:await enrichQueue(env,u,rows)});
@@ -444,6 +446,8 @@ async function api(req,env,path){
   const row=await stmt(env,'SELECT * FROM ph_fix WHERE id=? AND account=? AND stage!=\'discarded\'',path.split('/').pop(),u.account).first();
   check(row,'Proposal unavailable.',404);
   const fix={...JSON.parse(row.data),id:row.id,stage:row.stage,created:row.created,result:row.result};
+  const problem=fix.stage==='review'&&draftProblem(fix);
+  if(problem){fix.stage='blocked';fix.summary=problem;delete fix.approval}
   await enrichQueue(env,u,[fix]);
   if(fix.stage==='submitted')fix.cleanup=await cleanupReview(env,u,fix);
   return json(fix);
@@ -906,10 +910,46 @@ function readPatch(result,files,plain){
  const before=file.content.split(/\r?\n/).slice(start-1,end).join('\n');
  return applyEdit([file],{path:file.path,before,after:replacement.replace(/\r?\n$/,''),summary});
 }
+// These are static consistency checks, not execution of generated code.
+// Recheck old drafts on read and on submission without deleting their data.
+function draftProblem({path,diff,mode,content}){
+ if(mode==='basic'||!diff||!path)return '';
+ const lines=diff.split('\n').slice(2);
+ const added=lines.filter(l=>l.startsWith('+')).map(l=>l.slice(1)).join('\n');
+ const removed=lines.filter(l=>l.startsWith('-')).map(l=>l.slice(1)).join('\n');
+ if(path.endsWith('.py')){
+  if(/^\w+\s*=\s*\w+\.add_parser\([^\n]+\)\n[ \t]+\w+\.add_argument/m.test(added))
+   return 'The draft breaks Python indentation in the argument parser. Keep the original leading spaces.';
+  for(const [,flag] of added.matchAll(/\.add_argument\(["']--([\w-]+)["']/g)){
+   if(removed.includes('--'+flag))continue;
+   const attr=flag.replaceAll('-','_');
+   const usage=new RegExp('\\b(?:args|options|opts|ns)\\.'+attr+'\\b');
+   const flagLine=added.split('\n').find(l=>l.includes('.add_argument(')&&l.includes('--'+flag));
+   const block=flagLine&&content?.split(flagLine).at(1)?.split('.add_parser(')[0];
+   const handlerName=(block||added).match(/\.set_defaults\(func=(\w+)\)/)?.[1];
+   const handler=handlerName&&content?.split('def '+handlerName+'(')[1]?.split(/\n(?:def |class )/)[0];
+   if(handler&&!usage.test(handler)&&!handler.includes('getattr(')&&!added.includes('dest='))
+    return 'The draft registers a CLI option without using it in the command handler. Include both changes.';
+  }
+ }
+ if(path.endsWith('.html')&&/<label\b[^>]*style=["'][^"']*display\s*:\s*none[^>]*>[\s\S]{0,180}<input\b[^>]*checkbox/i.test(added)&&
+  !/\.style\.display\s*=|\.removeAttribute\(["']style|\.style\.removeProperty\(["']display/.test(added))
+  return 'The new checkbox would stay hidden. Remove inline display:none and use the hidden property for conditional visibility.';
+ if(path.endsWith('.html')){
+  for(const [tag] of added.matchAll(/<input\b[^>]*type=["']checkbox["'][^>]*>/gi)){
+   const id=tag.match(/\bid=["']([\w-]+)["']/)?.[1];
+   if(id&&!removed.includes(id)&&!tag.includes('onchange')&&!added.replace(tag,'').includes(id))
+    return 'The new checkbox is missing its handler. Wire the control to the filter and refresh it on change.';
+  }
+ }
+ return '';
+}
 async function aiEdit(files,text,modelKey){
  // First request a constrained edit. On a format or routing failure, switch
  // protocols and focus on one file. Never retry denied access or rate limits.
- for(const plain of [false,true]){
+ let feedback='';
+ for(const retry of [false,true]){
+  const plain=retry&&!feedback;
   const selected=plain?files.slice(0,1):files;
   const main=plain?11000:selected.length===1?23500:13000;
   const visible=selected.map((f,i)=>excerpt(f,text,i?Math.floor(10500/(selected.length-1)):main)).filter(Boolean);
@@ -917,20 +957,28 @@ async function aiEdit(files,text,modelKey){
   check(visible.length,'The selected line is too long. Choose a smaller source file.',422);
   const input={issue:text.slice(0,4500),files:visible.map(({path,numbered})=>({path,content:numbered}))};
   const linked=visible[0].multiple&&!plain;
+  let guidance='';
+  if(linked&&visible[0].path.endsWith('.py'))guidance='For a CLI flag include a separate edit in the command handler using the option and a separate edit in the parser. Keep original leading spaces including on the FIRST line. Replace the fewest possible lines. Keep old flags working and use data keys actually defined in helper files.';
+  if(linked&&visible[0].path.endsWith('.html'))guidance='For a filter include the markup, filtering logic and event listener. Use the hidden property for conditional visibility without inline display:none. Check both enabled and disabled behavior.';
   const format=linked?'Edit only the FIRST file. Other files are context only. Return JSON with path, edits (1-4 non-overlapping objects with start_line, end_line and replacement), and summary stating remaining tests. Use original line numbers even after earlier changes. Include all applicable wiring, handlers and UI or CLI options. Line numbers may have gaps. Never replace omitted lines. Maximum 80 removed plus added lines combined. Return empty edits if uncertain.':formats[Number(plain)];
   try{
    const result=await apiFetch('https://openrouter.ai/api/v1/chat/completions',{token:modelKey,method:'POST',ai:true,limit:180000,body:{
     model:'openrouter/free',max_tokens:3500,temperature:0.1,
     ...(!plain?{response_format:linked?groupFormat:patchFormat,reasoning:{enabled:false}}:{}),
-    messages:[{role:'system',content:editPrompt+' '+format},{role:'user',content:JSON.stringify(input)}]
+    messages:[{role:'system',content:[editPrompt,format,guidance,feedback].filter(Boolean).join(' ')},{role:'user',content:JSON.stringify(input)}]
    }});
    const edit=readPatch(result,visible,plain);
+   const problem=draftProblem(edit);
+   if(problem){
+    feedback='Correct this issue with the previous draft. '+problem;
+    throw new RetryModel(problem);
+   }
    console.info(plain?'patch-format: fallback accepted':'patch-format: primary accepted');
    return edit;
   }catch(e){
    // Fixed categories only. Never log the prompt, source, account or model output.
    if(e instanceof RetryModel)console.info(plain?'patch-format: fallback failed':'patch-format: retry');
-   if(plain||!(e instanceof RetryModel))throw e;
+   if(retry||!(e instanceof RetryModel))throw e;
   }
  }
 }
@@ -970,8 +1018,8 @@ async function prepareProposal(env,u,x,mode,auto,reader=null){
 async function autoScan(env,u,x){
  check(x.mode==='basic'||x.mode==='ai','Choose an automatic fix mode.');
  if(x.mode==='ai')check(x.aiConsent===true&&u.ai,'Connect OpenRouter and enable automatic AI processing first.',403);
- const ready=await stmt(env,"SELECT count(*) n FROM ph_fix WHERE account=? AND stage='review' AND created>?",u.account,now()-86400).first();
- if(ready.n>=5)return json({status:'queue-full',checked:0,created:0});
+ const ready=await stmt(env,"SELECT data FROM ph_fix WHERE account=? AND stage='review' AND created>? ORDER BY created DESC LIMIT 30",u.account,now()-86400).all();
+ if(ready.results.filter(row=>!draftProblem(JSON.parse(row.data))).length>=5)return json({status:'queue-full',checked:0,created:0});
  const slot=Math.floor(now()/600);
  try{await quota(env,u,'auto-scan:'+slot,1)}catch(e){if(e instanceof Problem&&e.status===429)return json({status:'cooldown',checked:0,created:0});throw e;}
  await quota(env,u,'auto-scan',6);
@@ -1086,6 +1134,8 @@ async function submit(env,u,x){
  check(row,'Proposal unavailable.',404);
  check(row.stage==='review'&&row.created>now()-86400,'This proposal expired or was already handled. Check the dashboard.',409);
  const p=JSON.parse(row.data);
+ const problem=draftProblem(p);
+ check(!problem,problem,409);
  check(x.approval===p.approval&&u.login===p.login&&allowedPath(p.path),'The proposal or account changed. Review again.',409);
  await quota(env,u,'submit',6);
  const delegated=x.publicGrant===true;
