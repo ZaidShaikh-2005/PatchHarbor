@@ -599,3 +599,89 @@ test('free AI targets the linked lines and retries once with a different format,
   });
  }finally{globalThis.fetch=prior}
 });
+test('Distinguish UI status labels from actual repository rules before sending public context',async t=>{
+ const prior=globalThis.fetch,writes=posts.length;
+ const file='src/report.html',name='src/cli.py';
+ const control='<input id="q"><input id="all"><span>no AI code</span>';
+ const template=[control, 'const label = count ? "some" : "no AI";', 'const msg = "No AI-written code found.";',
+  ...Array(2100).fill('<!-- filler -->'),'function drawFiles() {','  const rows = DATA.files;', '}', ''].join('\n');
+ const cli=['def cmd_progress(args):','    return _c("no AI code", "2")','    print("No AI-written code detected.")',
+  ...Array(2000).fill('# unrelated lines'),'parser.add_parser("progress")',''].join('\n');
+ const task={...issue,number:103,title:'Add report toggle',body:'In src/report.html, near #all, add a filter to drawFiles()'};
+ const files={[file]:template,[name]:cli,'CONTRIBUTING.md':'Discuss changes with maintainers.','src/AGENTS.md':'Use focused tests.','unrelated.md':'Example vulnerability'};
+ const one={start_line:1,end_line:1,replacement:control+'<input id="only">'};
+ const two={start_line:2105,end_line:2105,replacement:'  const rows = DATA.files.filter(x => x.c);'};
+ const group={path:file,edits:[two,one],summary:'Filter the report. Review the toggle.'};
+ let draft,requests,reads;
+ const count=()=>d.prepare('SELECT count(*) AS n FROM ph_fix').get().n;
+ globalThis.fetch=async(url,opts)=>{
+  const p=new URL(url).pathname;
+  if(p===base+'/issues/103')return Response.json(task);
+  if(p===base+'/git/trees/'+a)return Response.json({tree:Object.entries(files).map(([path,s])=>({path,mode:'100644',type:'blob',size:s.length}))});
+  if(p.startsWith(base+'/contents/')){
+   const path=p.slice((base+'/contents/').length),data=Buffer.from(files[path]);reads.push(path);
+   return Response.json({type:'file',encoding:'base64',content:data.toString('base64'),size:data.length,sha:b});
+  }
+  if(p==='/api/v1/chat/completions'){
+   requests.push(JSON.parse(opts.body));
+   return Response.json({choices:[{message:{content:JSON.stringify(draft)}}]});
+  }
+  return prior(url,opts);
+ };
+ const run=async (value=group)=>{
+  requests=[];reads=[];draft=value;
+  const n=count();
+  d.exec("DELETE FROM ph_limit WHERE action='generate'");
+  const response=await visit('bob','/api/generate',{...input,account:bob.account,mode:'ai',number:103});
+  const data=await response.json();
+  assert.equal(posts.length,writes);
+  assert.equal(count(),n+(response.ok?1:0));
+  return data;
+ };
+ const sent=()=>JSON.parse(requests[0].messages[1].content).files;
+ try{
+  await t.test('label text in code, two distant edits, one visible review, no unrelated data',async()=>{
+   const r=await run();
+   assert.equal(r.stage,'review',r.error);
+   assert.deepEqual(sent().map(f=>f.path),[file]);assert(!reads.includes('unrelated.md'));
+   assert(reads.includes('src/AGENTS.md'));
+   assert.equal(requests[0].response_format.json_schema.name,'linked_edits');
+   assert(sent()[0].content.includes('1|'+control)&&sent()[0].content.includes('2104|function drawFiles()'));
+   assert.equal(r.content,template.replace(control,one.replacement).replace('  const rows = DATA.files;',two.replacement));
+   assert.equal(r.diff.split('@@ -').length,3);
+   assert(r.diff.includes('+'+one.replacement)&&r.diff.includes('+'+two.replacement));
+   assert.equal((await visit('basic','/api/fix/'+r.id)).status,404);
+  });
+  await t.test('no guessed ranges, omitted lines, overlaps, mixed file edits, sensitive additions or excess changes',async()=>{
+   for(const e of [{...two,start_line:1000,end_line:1000},one,{...two,path:name},{...two,replacement:'private key'},
+                   {...two,replacement:'many\n'.repeat(82)}]){
+    const r=await run({...group,edits:[one,e]});
+    assert(r.error&&!r.id);assert(requests.length<=2);
+   }
+  });
+  await t.test('project policies and sensitive targets still stop generation before AI',async()=>{
+   for(const [path,line] of [['CONTRIBUTING.md','No AI code'],['src/AGENTS.md','No automated contributions'],
+     [file,'// Do not use AI'],[file,'// private key']]){
+    const old=files[path];files[path]+='\n'+line;
+    const r=await run();files[path]=old;
+    assert(r.error.includes(path));assert.equal(requests.length,0);
+   }
+  });
+  await t.test('CLI output and command parser are both included with original numbering',async()=>{
+   task.body='Add a format for '+String.fromCharCode(96)+'progress'+String.fromCharCode(96)+' in src/cli.py';
+   const r=await run({path:name,summary:'Update CLI',edits:[
+    {start_line:2,end_line:2,replacement:'    fmt = args.format\n    return fmt'},
+    {start_line:2004,end_line:2004,replacement:'parser.add_parser("progress").add_argument("--format")'}]});
+   assert.equal(r.stage,'review',r.error);
+   assert(sent()[0].content.includes('def cmd_progress')&&sent()[0].content.includes('2004|parser.add_parser'));
+   assert(r.diff.includes('@@ -2001,4 +2002,4 @@'));
+  });
+  await t.test('workflow issue gets a clear explanation without reading an unrelated dependency document or calling AI',async()=>{
+   task.title='[ci] Add Windows and macOS smoke jobs';
+   task.body='Jobs in .github/workflows/ci.yml run on Linux. Add a matrix and update docs/DEPENDENCY_POLICY.md if needed.';
+   const r=await run();
+   assert.match(r.error,/GitHub Actions workflow/);
+   assert.equal(requests.length,0);assert.equal(reads.length,0);
+  });
+ }finally{globalThis.fetch=prior}
+});
