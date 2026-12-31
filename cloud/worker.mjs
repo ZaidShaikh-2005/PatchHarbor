@@ -90,12 +90,75 @@ function notice(title,body,status=200){
  return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>PatchHarbor</title><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/world.css"><link rel="stylesheet" href="/cloud.css"><script defer src="/world.js"></script></head>
  <body><main class="gateway panel"><div class="brand"></div><h1>${escapeHTML(title)}</h1>${body}<a href="/#dashboard">Return to PatchHarbor</a></main></body></html>`,{status,headers:{'content-type':'text/html;charset=utf-8','content-security-policy':"default-src 'self'; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'"}});
 }
+// Public contribution OAuth is separate from the selected-repository GitHub App.
+// No OAuth grant is requested at sign-in or sent to the browser or model.
+async function publisherConfig(env){
+ if(env.PH_PUBLIC_ID && env.PH_PUBLIC_SECRET)return {id:env.PH_PUBLIC_ID,secret:env.PH_PUBLIC_SECRET};
+ const row=await stmt(env,"SELECT credential FROM ph_publisher WHERE account='config'").first();
+ return row?open(env,'publisher-config',row.credential):null;
+}
+async function publisherRow(env,u){
+ return stmt(env,'SELECT credential FROM ph_publisher WHERE account=? AND (expires IS NULL OR expires>?)',u.account,now()).first();
+}
+async function publishingToken(env,u){
+ const row=await publisherRow(env,u);
+ check(row,'Connect public GitHub access before approving this PR.',403);
+ return open(env,'public:'+u.account,row.credential);
+}
+async function setupPublisher(req,env){
+ const u=await identity(req,env);
+ check(u?.github&&u.account==='gh:'+env.PH_OWNER_ID,'Sign in as the site owner on this domain to configure public contributions.',403);
+ check(!await publisherConfig(env),'Public contributions are already configured.',409);
+ // Owner-only, write-once setup. No credential echo or public configuration endpoint.
+ const token=await digest('publisher-setup:'+u.sid);
+ if(req.method==='GET'){
+  const response=notice('Connect public contributions',`<p>Only the owner can configure the GitHub OAuth app for public pull requests. Use callback <code>${escapeHTML(env.PH_ORIGIN)}/auth/published</code>.</p>
+   <form action="/setup/publisher" method="post" autocomplete="off">
+   <input type="hidden" name="csrf" value="${token}">
+   <label class="field">OAuth client ID<input name="client" required maxlength="100"></label>
+   <label class="field">OAuth client secret<input type="password" autocomplete="new-password" name="secret" required maxlength="256"></label>
+   <button class="primary">Save encrypted configuration</button></form>`);
+  response.headers.set('content-security-policy',"default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+  return response;
+ }
+ check(req.method==='POST'&&req.headers.get('origin')===env.PH_ORIGIN&&req.headers.get('content-type')?.split(';')[0]==='application/x-www-form-urlencoded','Use the owner setup form.',403);
+ const form=new URLSearchParams(await bounded(req,1500));
+ const id=form.get('client')?.trim(),secret=form.get('secret')?.trim();
+ check(token===form.get('csrf')&&/^[A-Za-z0-9_-]{10,100}$/.test(id||'')&&/^[A-Za-z0-9_-]{32,256}$/.test(secret||''),'Verify the OAuth client details.');
+ const boxed=await cipher(env,'publisher-config',{id,secret});
+ await stmt(env,"INSERT INTO ph_publisher(account,credential) VALUES ('config',?)",boxed).run();
+ return redirect('/#dashboard');
+}
+async function publicOAuth(req,env,url,u,viaVercel){
+ const app=await publisherConfig(env);
+ check(app,'Public contributions are not configured yet.',409);
+ const redirect_uri=env.PH_ORIGIN+'/auth/published';
+ if(url.pathname==='/auth/publish'){
+  const f=await flow(env,'publish',u.sid,viaVercel);
+  const params=new URLSearchParams({client_id:app.id,redirect_uri,login:u.login,scope:'public_repo',state:f.state,
+   code_challenge:await digest(f.verifier),code_challenge_method:'S256'});
+  return redirect('https://github.com/login/oauth/authorize?'+params,f.cookie);
+ }
+ const f=await verifyFlow(req,env,url,'publish',u.sid);
+ const t=await apiFetch('https://github.com/login/oauth/access_token',{method:'POST',body:{
+  client_id:app.id,client_secret:app.secret,code:url.searchParams.get('code'),redirect_uri,code_verifier:f.verifier}});
+ check(t.access_token&&t.scope?.trim()==='public_repo','Only the public_repo permission is supported. Check the authorization on GitHub.',403);
+ const viewer=await git('/user',t.access_token);
+ check('gh:'+viewer.id===u.account&&viewer.login===u.login,'Connect the same GitHub account you used to sign in.',403);
+ const expires=t.expires_in===undefined?null:now()+Number(t.expires_in);
+ check(expires===null||Number.isSafeInteger(expires)&&expires>now(),'GitHub authorization expired.',403);
+ const boxed=await cipher(env,'public:'+u.account,t.access_token);
+ await stmt(env,`INSERT INTO ph_publisher(account,credential,expires) VALUES(?,?,?)
+  ON CONFLICT(account) DO UPDATE SET credential=excluded.credential,expires=excluded.expires`,u.account,boxed,expires).run();
+ return redirect('/#dashboard',cookie('flow','',0));
+}
+
 async function auth(req,env,url){
  const path=url.pathname,origin=env.PH_ORIGIN;
  const app=await config(env);
  const viaVercel=req.headers.get('x-patchharbor-frontend')==='vercel';
  const state=url.searchParams.get('state')||'';
- const callback=path==='/auth/authorized'||path==='/auth/model';
+ const callback=path==='/auth/authorized'||path==='/auth/model'||path==='/auth/published';
  const returningToVercel=callback&&/^vc\.[a-zA-Z0-9_-]{43}$/.test(state);
  if(viaVercel||returningToVercel){
   check(/^https:\/\/[a-z0-9-]+\.vercel\.app$/.test(env.PH_VERCEL_ORIGIN||''),'Use the main dashboard until this deployment is connected.',503);
@@ -151,6 +214,7 @@ async function auth(req,env,url){
  }
  const u=await identity(req,env);
  check(u?.github,'Sign in with GitHub first.',401);
+ if(path==='/auth/publish'||path==='/auth/published')return publicOAuth(req,env,url,u,viaVercel);
  if(path==='/auth/ai'){
   const f=await flow(env,'ai',u.sid,viaVercel);
   return redirect('https://openrouter.ai/auth?'+new URLSearchParams({callback_url:(viaVercel?env.PH_VERCEL_ORIGIN:origin)+'/auth/model',state:f.state,code_challenge:await digest(f.verifier),code_challenge_method:'S256',key_label:'PatchHarbor',expiration:'1-day'}),f.cookie);
@@ -204,7 +268,8 @@ async function api(req,env,path){
  const u=await identity(req,env);
  if(req.method==='GET'&&path==='/api/me'){
   const app=await config(env);
-  return json({ready:!!app,user:u?{login:u.login,github:u.github,ai:!!u.ai,account:await digest(u.account),install:u.github&&app?.slug?'https://github.com/apps/'+app.slug+'/installations/new':''}:null});
+  const publicPR=u?.github&&await publisherConfig(env)?(await publisherRow(env,u)?'connected':'available'):null;
+  return json({ready:!!app,user:u?{login:u.login,publicPR,github:u.github,ai:!!u.ai,account:await digest(u.account),install:u.github&&app?.slug?'https://github.com/apps/'+app.slug+'/installations/new':''}:null});
  }
  check(u,'Sign in to continue.',401);
  if(req.method==='GET'&&path==='/api/access'){
@@ -215,8 +280,12 @@ async function api(req,env,path){
  }
  if(req.method==='GET'&&path==='/api/dashboard'){
   const saved=await stmt(env,'SELECT data FROM ph_saved WHERE account=? ORDER BY updated DESC LIMIT 200',u.account).all();
-  const fixes=await stmt(env,'SELECT id,ticket,stage,created,result,json_extract(data,\'$.title\') title,json_extract(data,\'$.mode\') mode,json_extract(data,\'$.auto\') auto FROM ph_fix WHERE account=? AND stage!=\'discarded\' ORDER BY CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN 0 ELSE 1 END, created DESC LIMIT 30',u.account).all();
-  return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:fixes.results});
+  const fixes=await stmt(env,'SELECT id,ticket,stage,created,result,CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN data ELSE NULL END preview,json_extract(data,\'$.title\') title,json_extract(data,\'$.mode\') mode,json_extract(data,\'$.auto\') auto FROM ph_fix WHERE account=? AND stage!=\'discarded\' ORDER BY CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN 0 ELSE 1 END, created DESC LIMIT 30',u.account).all();
+  return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:fixes.results.map(({preview,...item})=>{
+   if(!preview)return item;
+   const {repo,base,branch,sha,login,diff,body,approval,summary}=JSON.parse(preview);
+   return {...item,repo,base,branch,sha,login,diff,body,approval,summary};
+  })});
  }
  if(req.method==='GET'&&/^\/api\/fix\/[\w-]{43}$/.test(path)&&u.github){
   const row=await stmt(env,'SELECT * FROM ph_fix WHERE id=? AND account=? AND stage!=\'discarded\'',path.split('/').pop(),u.account).first();
@@ -248,6 +317,10 @@ async function api(req,env,path){
   return json({ok:true});
  }
  check(u.github,'Connect GitHub first.',401);
+ if(path==='/api/unlink-public'){
+  await stmt(env,'DELETE FROM ph_publisher WHERE account=?',u.account).run();
+  return json({ok:true});
+ }
  if(path==='/api/disconnect'){
   await stmt(env,'UPDATE ph_session SET ai=NULL WHERE sid=?',u.sid).run();return json({ok:true});
  }
@@ -262,8 +335,9 @@ async function api(req,env,path){
 }
 async function route(req,env){
  const url=new URL(req.url),path=url.pathname;
- if(path.startsWith('/api/')||path.startsWith('/auth/')||path==='/setup/github'){
+ if(path.startsWith('/api/')||path.startsWith('/auth/')||path==='/setup/github'||path==='/setup/publisher'){
   check(url.origin===env.PH_ORIGIN,'Use the main PatchHarbor address.',403);
+  if(path==='/setup/publisher')return setupPublisher(req,env);
   if(path.startsWith('/api/'))return api(req,env,path);
   check(req.method==='GET','Expected browser navigation.',405);
   return auth(req,env,url);
@@ -326,8 +400,8 @@ function rankFile(path,text){
  if(/test/.test(s)&&/test/.test(path))n+=4;
  return n+path.toLowerCase().split(/[\W_]+/).filter(w=>words.has(w)).length*6;
 }
-async function context(x,token){
- const base=await inspectIssue(x,token);
+async function context(x,token,checked){
+ const base=checked||await inspectIssue(x,token);
  const {sha,root,text}=base;
  const tree=await git(root+'/git/trees/'+sha+'?recursive=1',token,{limit:4000000});
  check(!tree.truncated&&Array.isArray(tree.tree),'Repository too large for online analysis.');
@@ -343,7 +417,7 @@ async function context(x,token){
    .sort((a,b)=>rankFile(b.path,text)-rankFile(a.path,text)||a.path.length-b.path.length);
  check(list.length,basic?'Basic mode needs a small documentation file named in the issue or selected by path.':'No suitable file found. Try an existing source file below 16 KB.');
  if(basic)check(list.length<=4&&list.reduce((n,f)=>n+f.size,0)<=24000,'Choose the exact documentation file path.',422);
- if(x.auto){
+ if(x.auto||x.submission){
   const dirs=new Set(list.slice(0,4).flatMap(f=>{const parts=f.path.split('/');return parts.slice(0,-1).map((_,i)=>parts.slice(0,i+1).join('/'));}));
   const nested=entries.filter(f=>dirs.has(f.path.split('/').slice(0,-1).join('/'))&&/^(?:AGENTS\.md|CONTRIBUTING(?:\.md|\.rst)?)$/i.test(f.path.split('/').at(-1))&&!policies.includes(f));
   check(nested.length<=6,'Review nested contribution rules manually.');
@@ -546,6 +620,32 @@ async function autoScan(env,u,x){
  return json({status:'no-match',checked,created:0});
 }
 
+function verifyFork(head,viewer,repo,target){
+ check(head?.private===false&&!head.archived&&!head.disabled&&head.fork===true&&
+  head.owner?.id===viewer.id&&head.full_name===target&&head.parent?.id===repo.id,
+  'This name is already in use or the fork does not match the project. Nothing was overwritten.',409);
+ check(head.permissions?.push===true,'GitHub did not grant permission to write to this fork.',403);
+}
+async function ensureFork(root,dest,viewer,repo,target,sha,token,existing){
+ // Create exactly once. A 202 does not mean Git objects are ready yet.
+ let id=existing?.id;
+ if(!existing){
+  const fork=await git(root+'/forks',token,{method:'POST',body:{name:repo.name,default_branch_only:true}});
+  check(fork.private===false&&fork.fork===true&&fork.owner?.id===viewer.id&&fork.full_name===target&&
+    Number.isSafeInteger(fork.id),'GitHub did not confirm the expected public fork.',409);
+  id=fork.id;
+ }
+ for(const delay of [0,650,1200,2200,3500,5000,7500,10000]){
+  if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+  const head=await git(dest,token,{allowMissing:true});
+  if(!head)continue;
+  check(head.id===id,'Destination changed.',409);
+  verifyFork(head,viewer,repo,target);
+  const base=await git(dest+'/git/commits/'+sha,token,{allowMissing:true});
+  if(base?.sha===sha)return id;
+ }
+ throw new Problem('GitHub is still preparing the fork. Check its status on GitHub.',409);
+}
 async function submit(env,u,x){
  check(x.confirm===true&&typeof x.id==='string'&&x.id.length===43,'Review and approve this exact change first.',403);
  const row=await stmt(env,'SELECT * FROM ph_fix WHERE id=? AND account=?',x.id,u.account).first();
@@ -554,37 +654,68 @@ async function submit(env,u,x){
  const p=JSON.parse(row.data);
  check(x.approval===p.approval&&u.login===p.login&&allowedPath(p.path),'The proposal or account changed. Review again.',409);
  await quota(env,u,'submit',6);
- const token=await open(env,'github:'+u.sid,u.credential);
- const viewer=await git('/user',token);
+ const delegated=x.publicGrant===true;
+ const token=delegated?await publishingToken(env,u):await open(env,'github:'+u.sid,u.credential);
+ let viewer;
+ try{viewer=await git('/user',token)}
+ catch(e){
+  if(delegated&&e.status===401){
+   await stmt(env,'DELETE FROM ph_publisher WHERE account=?',u.account).run();
+   throw new Problem('Public GitHub access expired. Reload and enable one-click PRs again.',403);
+  }
+  throw e;
+ }
  check('gh:'+viewer.id===u.account&&viewer.login===u.login,'Reconnect GitHub.',403);
- const {repo,base,sha,issue,root}=await inspectIssue(p,token);
+ // Refresh the exact file and scan root and nested contribution policies again.
+ const checked=await inspectIssue(p,token);
+ const {repo,base,sha,issue,root}=checked;
+ if(p.auto&&'gh:'+repo.owner.id!==u.account)check(issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name)),'The invitation to contribute changed.',409);
  check(repo.id===p.repoId&&base===p.base&&p.sha===sha&&issue.updated_at===p.issueUpdated,'Issue or default branch changed. Generate a fresh fix.',409);
- const file=await fileAt(root,sha,p.path,token);
- check(file.sha===p.blob,'File changed. Generate a fresh fix.',409);
+ const {files}=await context({repo:p.repo,number:p.number,path:p.path,mode:p.mode,submission:true},token,checked);
+ const file=files.find(f=>f.path===p.path);
+ check(file&&file.sha===p.blob,'File changed. Generate a fresh fix.',409);
  const target=repo.owner.id===viewer.id?repo.full_name:u.login+'/'+repo.name;
  check(target===x.target&&validRepo(target),'Confirm the destination in the proposal.',409);
  const dest='/repos/'+target;
- const head=dest===root?repo:await git(dest,token,{allowMissing:true});
- check(head&&head.private===false&&head.owner.id===viewer.id&&head.full_name===target&&
-   (head.id===repo.id||(head.fork&&head.parent?.id===repo.id)),'Create a public fork under your own account with the original repository name and install the app on it first.',409);
- check(head.permissions?.push===true,'Grant PatchHarbor access to this specific repository on GitHub.',403);
- const access=await installationAccess(env,u,token,target);
- check(access.repos.includes(target),'PatchHarbor needs code and pull request access on the selected destination.',403);
+ const cross=target!==repo.full_name;
+ const head=cross?await git(dest,token,{allowMissing:true}):repo;
+ if(cross&&head)verifyFork(head,viewer,repo,target);
+ if(cross&&!head)check(delegated&&repo.allow_forking!==false,'Enable one-click PRs for public forks, or check whether this project allows forks.',403);
+ if(!cross)check(head.permissions?.push===true,'GitHub did not grant write access to this repository.',403);
+ if(!delegated){
+  const access=await installationAccess(env,u,token,target);
+  check(access.repos.includes(target),'PatchHarbor needs code and pull request access on the selected destination.',403);
+ }
  const exists=await git(root+'/pulls?'+new URLSearchParams({head:u.login+':'+p.branch,state:'all'}),token);
  check(Array.isArray(exists)&&!exists.length,'A pull request exists for this branch.',409);
  const commit=await git(root+'/git/commits/'+sha,token);
  check(validSha(commit.tree?.sha),'Base tree unavailable.');
- const claim=await stmt(env,"UPDATE ph_fix SET stage='submitting' WHERE id=? AND account=? AND stage='review'",x.id,u.account).run();
- check(claim.meta.changes===1,'Already submitting. Refresh the dashboard.',409);
- let madeBranch=false;
+ const claim=await stmt(env,`UPDATE ph_fix SET stage='submitting' WHERE id=? AND account=? AND stage='review'
+  AND created>? AND NOT EXISTS (SELECT 1 FROM ph_fix WHERE account=? AND ticket=? AND stage IN ('submitting','submitted'))`,
+  x.id,u.account,now()-86400,u.account,row.ticket).run();
+ check(claim.meta.changes===1,'A request for this issue is already in progress or submitted. Refresh the dashboard.',409);
+ let madeBranch=false,writing=false;
  try{
+   let destId=head?.id;
+   if(cross&&delegated)destId=await ensureFork(root,dest,viewer,repo,target,sha,token,head);
+   if(cross){
+    const fresh=await inspectIssue(p,token);
+    check(fresh.repo.id===p.repoId&&fresh.base===base&&fresh.sha===sha&&fresh.issue.updated_at===p.issueUpdated,
+      'The issue or branch changed while preparing your fork. Generate a new fix.',409);
+   }
+   writing=true;
    const write=(path,body)=>git(dest+path,token,{method:'POST',body});
    const tree=await write('/git/trees',{base_tree:commit.tree.sha,tree:[{path:p.path,mode:'100644',type:'blob',content:p.content}]});
    check(validSha(tree.sha),'Could not create tree.');
    const next=await write('/git/commits',{message:p.title,tree:tree.sha,parents:[sha]});
    check(validSha(next.sha),'Could not create commit.');
-   const live=await git(root+'/git/ref/heads/'+base,token);
-   check(live.object.sha===sha,'Base revision changed.');
+   const live=await inspectIssue(p,token);
+   check(live.repo.id===p.repoId&&live.base===base&&live.sha===sha&&live.issue.updated_at===p.issueUpdated,'Issue or base revision changed.');
+   if(cross){
+    const current=await git(dest,token);
+    check(current.id===destId,'Fork identity changed.',409);
+    verifyFork(current,viewer,repo,target);
+   }
    const ref=await write('/git/refs',{ref:'refs/heads/'+p.branch,sha:next.sha});
    madeBranch=true;
    check(ref.object?.sha===next.sha,'Check the new branch on GitHub.');
@@ -593,7 +724,13 @@ async function submit(env,u,x){
    const link='https://github.com/'+p.repo+'/pull/'+pr.number;
    await stmt(env,"UPDATE ph_fix SET stage='submitted',result=? WHERE id=? AND account=?",link,x.id,u.account).run();
    return json({url:link});
- }catch{
+ }catch(e){
+   // The only possible external effect at this stage is a fork. A fresh, explicit
+   // approval rechecks its existence. Never automatically repeat a mutation.
+   if(!writing){
+    await stmt(env,"UPDATE ph_fix SET stage='review' WHERE id=? AND account=? AND stage='submitting'",x.id,u.account).run();
+    throw new Problem((e instanceof Problem?e.message:'GitHub did not confirm fork creation.')+' No PR was sent. Your account may now have the public fork.',409);
+   }
    const link=madeBranch?'https://github.com/'+p.repo+'/compare/'+encodeURIComponent(base)+'...'+u.login+':'+encodeURIComponent(p.branch):'https://github.com/'+target+'/branches';
    await stmt(env,"UPDATE ph_fix SET stage='blocked',result=? WHERE id=? AND account=?",link,x.id,u.account).run();
    throw new Problem('Submission was not confirmed. Inspect the branch and PR list in GitHub before taking further action. Automatic retries are disabled.',409);

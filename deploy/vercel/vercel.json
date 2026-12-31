@@ -15,6 +15,6 @@
   "rewrites": [
     {"source":"/auth/:action","destination":"/api/patchharbor?ph=auth/:action"},
     {"source":"/api/fix/:id","destination":"/api/patchharbor?ph=api/fix/:id"},
-    {"source":"/api/:action(me|dashboard|access|logout|save|disconnect|discard|generate|autoscan|submit)","destination":"/api/patchharbor?ph=api/:action"}
+    {"source":"/api/:action(me|dashboard|access|logout|save|unlink-public|disconnect|discard|generate|autoscan|submit)","destination":"/api/patchharbor?ph=api/:action"}
   ]
 }

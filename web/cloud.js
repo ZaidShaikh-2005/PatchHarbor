@@ -4,7 +4,7 @@ let account=null,configured=false,serverLive=false,fixes=[],loadError='',cloudBu
 async function cloud(path,payload){
  const r=await fetch('/api/'+path,{method:payload?'POST':'GET',cache:'no-store',credentials:'same-origin',
   headers:payload?{'Content-Type':'application/json','X-PatchHarbor':'1'}:{},
-  body:payload?JSON.stringify({...payload,account:account?.account}):undefined,signal:AbortSignal.timeout(['generate','autoscan'].includes(path)?160000:path==='submit'?60000:12000)});
+  body:payload?JSON.stringify({...payload,account:account?.account}):undefined,signal:AbortSignal.timeout(['generate','autoscan'].includes(path)?160000:path==='submit'?145000:12000)});
  const j=await r.json();
  if(!r.ok)throw Error(j.error||'Request failed');
  return j;
@@ -41,8 +41,22 @@ async function checkRepoAccess(force=false){
  }).catch(()=>{repoAccess={repos:[],status:'error',time:Date.now()}}).finally(()=>{
   accessPromise=null;
   const box=$('#repoAccess');if(box)box.innerHTML=repoStatus();
+  if(!cloudBusy&&$('#fixQueue'))$('#fixQueue').innerHTML=queuePanel();
  });
  return accessPromise;
+}
+function publicAccessPanel(){
+ if(!account?.publicPR)return '';
+ const learn=external('https://github.com/settings/applications',tr('GitHub authorizations','GitHub permissions'));
+ if(account.publicPR==='connected')return `<h3>${tr('One-click PRs','One-click PRs')}</h3>
+ <strong class="connected">${tr('Public forks enabled','Public forks chalu hain')}</strong>
+ <p class="small">${tr('Approve a fix to create or reuse a public fork and open its PR. Disconnect here to forget this grant, or revoke it on GitHub.','Approval ke baad hi public fork aur PR banega. Access hataane ke liye yahan disconnect ya GitHub par revoke karo.')} ${learn}</p>
+ <button data-cloud="unlink-public">${tr('Disconnect public access','Public access hatao')}</button>`;
+ return `<h3>${tr('One-click PRs','One-click PRs')}</h3>${connectPublic()}`;
+}
+function connectPublic(){
+ return `<p class="small">${tr('Optional GitHub permission to read and write accessible public repositories. Saved encrypted for this account until disconnected or expired. Connecting never creates a fork or PR.','GitHub se accessible public repos ka read/write access milega. Permission account ke liye encrypted rahegi. Connect karne se fork ya PR nahi banega.')}</p>
+ <a class="btn" target="_top" href="/auth/publish">${tr('Enable one-click PRs','One-click PRs chalu karo')}</a>`;
 }
 function repoStatus(){
  if(!repoAccess)return '<p>'+tr('Checking GitHub access…','GitHub access check ho raha hai…')+'</p>';
@@ -83,12 +97,32 @@ function autoPanel(){
  <label class="field">${tr('Automatic mode','Auto mode')}<select id="autoMode"><option value="basic" ${autoMode()==='basic'?'selected':''}>Basic Free · ₹0</option><option value="ai" ${autoMode()==='ai'?'selected':''} ${account.ai?'':'disabled'}>Basic + Advanced AI · Free models</option></select></label>
  <p class="small">${account.ai?tr('AI mode sends selected public issue and file context to OpenRouter. Only enable if you agree.','AI mode public issue aur file context OpenRouter ko bhejta hai. Agree ho tab enable karo.'):tr('For code, tests, accessibility and other complex fixes, connect OpenRouter in the sidebar.','Code, tests, accessibility aur complex fixes ke liye sidebar mein OpenRouter connect karo.')}</p>
  <div class="cloud-actions"><button data-cloud="auto-toggle" class="${active?'':'primary'}">${active?tr('Pause','Pause'):tr('Resume autopilot','Auto start karo')}</button><button data-cloud="auto-now" ${autoBusy||!active?'disabled':''}>${tr('Search now','Abhi dhoondo')}</button></div>
- <p class="small">${tr('Scans every 10 minutes while this dashboard is active, prioritizing your approved repos. Up to five pending proposals. Other repositories may require a fork and access before PR submission.','Dashboard active ho toh har 10 minute scan. Pehle approved repos. Max 5 pending fixes. Doosre repos ke PR ke liye fork aur access chahiye ho sakta hai.')} ${autoLast?tr('Last scan: ','Last scan: ')+esc(new Date(autoLast).toLocaleTimeString()):''}</p>`;
+ <p class="small">${tr('Scans every 10 minutes while this dashboard is active, prioritizing your approved repos. Up to five pending proposals. Only your approval can publish a change.','Dashboard active ho toh har 10 minute scan. Pehle approved repos. Max 5 pending fixes. Tumhare approval par hi PR jayega.')} ${autoLast?tr('Last scan: ','Last scan: ')+esc(new Date(autoLast).toLocaleTimeString()):''}</p>`;
+}
+function diffPreview(diff){
+ return '<pre class="change">'+diff.split('\n').map(line=>`<span class="${line.startsWith('+')?'plus':line.startsWith('-')?'minus':''}">${esc(line)}</span>`).join('\n')+'</pre>';
+}
+function inlineReview(f){
+ const target=account.login+'/'+f.repo.split('/')[1];
+ const fork=f.repo.toLowerCase()!==target.toLowerCase();
+ const delegated=account.publicPR==='connected';
+ const ready=f.login===account.login&&(delegated||repoAccess?.repos.some(r=>r.toLowerCase()===target.toLowerCase()));
+ const action=ready?`<button type="button" class="primary" data-cloud="approve" data-id="${esc(f.id)}">${tr('Approve & submit PR','Approve karke PR bhejo')}</button>`:
+  account.publicPR==='available'?connectPublic():`<p class="small">${repoAccess?tr('GitHub access is required for this destination.','Is repo ke liye GitHub ki permission chahiye.'):tr('Checking GitHub access…','GitHub access check ho raha hai…')}</p>`;
+ return `<article class="queued-fix">
+  <div class="line"><strong>${external('https://github.com/'+f.repo+'/issues/'+f.ticket.split('#')[1],f.ticket)}</strong><span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'} · ${f.auto?'Auto':'Manual'}</span></div>
+  <h3>${esc(f.title)}</h3><p>${esc(f.summary)}</p>
+  ${diffPreview(f.diff)}
+  <details><summary>${tr('PR description and branch','PR ka text aur branch')}</summary><p>${esc(target)} · ${esc(f.branch)}</p><pre>${esc(f.body)}</pre></details>
+  <p>${fork&&delegated?tr('Approval creates or reuses your public fork','Approve karne par ye public fork banega ya reuse hoga')+' <b>'+esc(target)+'</b>. ':''}${tr('A new branch and commit will open a public PR targeting','Nayi branch aur commit se public PR jayega')} <b>${esc(f.repo)} · ${esc(f.base)}</b> (${esc(f.sha.slice(0,8))}).</p>
+  <p class="small">${tr('Project restrictions are rechecked. Tests have not run. Workflows may run. No auto-merge.','Project restrictions dobara check hongi. Tests nahi chale hain. Workflows chal sakte hain. Auto-merge band hai.')}</p>
+  <div class="cloud-actions">${action}<button type="button" data-cloud="open" data-id="${esc(f.id)}">${tr('Full review','Puri details')}</button></div>
+ </article>`;
 }
 function queuePanel(){
  const pending=pendingFixes(),others=fixes.filter(f=>!pending.includes(f));
- const cards=rows=>rows.map(f=>`<div class="cloud-job"><div><p>${esc(f.ticket)} · ${stamp(f.created*1000)}</p><h3>${esc(f.title)}</h3><span class="chip easy">${pending.includes(f)?tr('Approval pending','Approval pending'):esc(f.stage==='review'?'expired':f.stage)}</span> <span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'}</span> <span class="chip">${f.auto?'Auto':'Manual'}</span></div>
- <button class="${pending.includes(f)?'primary':''}" data-cloud="open" data-id="${esc(f.id)}">${pending.includes(f)?tr('Review & approve','Review aur approve'):'Details'}</button></div>`).join('');
+ const cards=rows=>rows.map(f=>pending.includes(f)&&f.diff&&f.approval?inlineReview(f):`<div class="cloud-job"><div><p>${esc(f.ticket)} · ${stamp(f.created*1000)}</p><h3>${esc(f.title)}</h3><span class="chip easy">${pending.includes(f)?tr('Approval pending','Approval pending'):esc(f.stage==='review'?'expired':f.stage)}</span> <span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'}</span> <span class="chip">${f.auto?'Auto':'Manual'}</span></div>
+ <button class="${pending.includes(f)?'primary':''}" data-cloud="open" data-id="${esc(f.id)}">${pending.includes(f)?tr('Review fix','Fix dekho'):'Details'}</button></div>`).join('');
  return `<div class="line"><h2>${tr('Approval queue','Approval queue')} · ${pending.length}</h2><button data-cloud="reload">Refresh</button></div>
  ${pending.length?cards(pending):`<p>${tr('No fixes waiting. Autopilot will add reliable proposals here, or prepare one manually below.','Abhi approval pending nahi hai. Auto agent yahan fixes add karega, ya neeche manual fix banao.')}</p>`}
  ${others.length?`<details class="history"><summary>${tr('Previous fixes and pull requests','Purane fixes aur PRs')} · ${others.length}</summary>${cards(others)}</details>`:''}`;
@@ -132,6 +166,7 @@ function dashboard(){
   <button data-cloud="disconnect">${tr('Disconnect AI','AI hatao')}</button>`:`<p>${tr('Connect your own OpenRouter account to use free models. Availability and rate limits vary.','Free models ke liye apna OpenRouter account connect karo. Usage limit ho sakti hai.')}</p>
   <a class="btn" target="_top" href="/auth/ai">Connect OpenRouter</a>`}
   <p class="small">${tr('The key stays encrypted for this session. Revoke it at OpenRouter to invalidate it entirely.','Key session mein encrypted hai. Key poori tarah hatane ke liye OpenRouter mein revoke karo.')} ${external('https://openrouter.ai/settings/keys','Manage keys')}</p>
+  ${publicAccessPanel()}
   ${account.install?`<h3>GitHub App</h3><div id="repoAccess" aria-live="polite">${repoStatus()}</div>`:''}`:loginActions();
  return `<div class="layout cloud-grid">
   <aside class="panel cloud-card"><h2>${user}</h2>
@@ -168,8 +203,8 @@ function modeDetails(mode){
  tr('OpenRouter receives the public issue and up to four small public files. Free model availability and limits apply.','Public issue aur chaar tak chhoti files OpenRouter ko jayengi. Free model ki limit ho sakti hai.');
 }
 function modeConsent(mode){
- return mode==='basic'?tr('I checked the project rules and want to prepare this documentation fix.','Maine project rules check kiye hain. Basic fix taiyaar karo.') :
- tr('I checked the project rules and agree to send this public context for AI processing.','Maine project rules check kiye hain aur public context AI ko bhejne ki permission deta hoon.');
+ return mode==='basic'?tr('Prepare this documentation fix without sending data to an AI provider.','AI ke bina documentation ka fix taiyaar karo.') :
+ tr('I agree to send this public issue and relevant files to OpenRouter.','Public issue aur relevant files OpenRouter ko bhejne ki permission deta hoon.');
 }
 function solveDialog(i){
  if(!account?.github){
@@ -186,26 +221,27 @@ function solveDialog(i){
   <div class="cloud-actions"><button class="primary" data-cloud="generate" disabled>${tr('Generate fix','Fix banao')}</button></div>
   <p class="small">${tr('No code is run or posted during generation.','Is step mein code run ya post nahi hoga.')}</p>`);
 }
-async function verifyTarget(p,force=false){
- const box=$('#targetStatus');
- if(!box||p!==proposal)return;
- const checkbox=$('#reviewOK'),button=$('[data-cloud=submit]');
- if(checkbox){checkbox.disabled=true;checkbox.checked=false}button.disabled=true;
- box.textContent=tr('Checking PR permissions…','PR permissions check ho rahi hain…');
- await checkRepoAccess(force);
- if(box!==$('#targetStatus')||p!==proposal)return;
+async function verifyTarget(p){
+ const box=$('#targetStatus'),button=$('[data-cloud=submit]');
+ if(!box||!button||p!==proposal)return;
  const target=account.login+'/'+p.repo.split('/')[1];
- const allowed=repoAccess?.repos.includes(target);
- if(allowed){
-  box.innerHTML='<strong class="connected">PR access verified · '+esc(target)+'</strong>';
-  if(checkbox)checkbox.disabled=false;if(p.auto)button.disabled=false;return;
+ const fork=p.repo.toLowerCase()!==target.toLowerCase();
+ button.disabled=true;
+ box.textContent=tr('Checking access…','Access check ho raha hai…');
+ const delegated=account.publicPR==='connected';
+ if(!delegated)await checkRepoAccess(true);
+ if(box!==$('#targetStatus')||p!==proposal)return;
+ if(delegated||repoAccess?.repos.some(r=>r.toLowerCase()===target.toLowerCase())){
+  box.textContent=fork&&delegated?
+   tr('After approval, PatchHarbor will create or reuse your public fork, commit to a new branch and open the PR.','Approve karne par PatchHarbor tumhara public fork banayega ya purana use karega, phir nayi branch par commit karke PR bhejega.'):
+   tr('After approval, PatchHarbor will commit to a new branch and open the PR.','Approve karne par PatchHarbor nayi branch par commit karke PR bhejega.');
+  button.disabled=false;return;
  }
- const indeterminate=['partial','error'].includes(repoAccess?.status);
- if(checkbox)checkbox.disabled=true;
- const message=indeterminate?tr('Check access again before approving this proposal.','Approve karne se pehle access dobara check karo.'):
-  tr('Select this public repository on GitHub to enable submission.','PR bhejne ke liye GitHub par ye public repo select karo.');
- box.innerHTML='<p>'+message+'</p><div class="row">'+
-  external(repoAccess?.manage||account.install,target,'btn')+'<button data-cloud="recheck">'+tr('Check again','Dobara check karo')+'</button></div>';
+ box.innerHTML=account.publicPR==='available'?connectPublic():
+  '<p>'+tr('This repository is outside your GitHub App access.','Ye repo tumhare GitHub App access mein nahi hai.')+'</p>'+
+  (fork?external('https://github.com/'+p.repo+'/fork',tr('Create a fork manually','Khud fork banao'),'btn')+' ':'')+
+  external(repoAccess?.manage||account.install,tr('Manage GitHub access','GitHub permission dekho'),'btn');
+ button.hidden=true;
 }
 function previewProposal(p){
  proposal=p;
@@ -214,7 +250,7 @@ function previewProposal(p){
  const ready=p.stage==='review'&&!expired;
  const body=`<div class="meta">${external(url(p),key(p))} · ${esc(p.stage)} · ${p.mode==='basic'?'Basic Free':'Advanced AI'}</div>
  <p>${esc(p.summary)}</p>
- <h3>${esc(p.path)}</h3><pre class="change">${p.diff.split('\n').map(line=>`<span class="${line.startsWith('+')?'plus':line.startsWith('-')?'minus':''}">${esc(line)}</span>`).join('\n')}</pre>
+ <h3>${esc(p.path)}</h3>${diffPreview(p.diff)}
  <details><summary>${tr('Full proposed file','Puri file')}</summary><pre>${esc(p.content)}</pre></details>
  <h3>${tr('Public pull request','Public pull request')}</h3>
  <p>${tr('New branch in','Nayi branch')} <b>${esc(target)}</b> · ${esc(p.branch)}</p>
@@ -222,12 +258,11 @@ function previewProposal(p){
  <pre>${esc(p.title)}\n\n${esc(p.body)}</pre>
  ${expired&&p.stage==='review'?'<p>This proposal expired. Generate a fresh one.</p>':''}
  ${p.result?external(p.result,p.stage==='submitted'?'View pull request':'Inspect on GitHub','btn primary'):''}
- ${ready?`<p>${tr('The patch has not been executed or tested. Approval creates a public branch, commit and pull request as you. Repository workflows may run. No auto-merge.','Patch test nahi hua. Approval par tumhare naam se public branch, commit aur PR banega. Repo workflows chal sakte hain. Auto-merge band hai.')}</p>
- ${p.repo!==target?`<p>${external('https://github.com/'+p.repo+'/fork','Create your fork first')} · ${tr('Keep the original name.','Original naam rakho.')}</p>`:''}
- <div id="targetStatus" aria-live="polite"></div>
- ${p.auto?`<p class="small">${tr('By clicking approve, you confirm you reviewed the diff and project contribution rules and authorize this exact public PR.','Approve par click karne ka matlab: tumne diff aur project rules check kiye aur isi public PR ko authorize kiya.')}</p>`:`<label class="confirm"><input id="reviewOK" type="checkbox" disabled>${tr('I reviewed this diff, checked the project rules and approve this exact public pull request.','Maine diff aur project rules check kiye hain. Main isi public PR ko approve karta hoon.')}</label>`}
- <button class="primary" data-cloud="submit" disabled>${tr('Approve & submit PR','Approve karke PR bhejo')}</button>`:''}
- ${['review','blocked'].includes(p.stage)?'<button data-cloud="discard">Discard proposal</button>':''}`;
+ ${ready?`<p class="small">${tr('We recheck the issue, base revision and known contribution restrictions. Tests have not run. This public PR uses your GitHub account. Workflows may run. No auto-merge.','Issue, base aur project ki known restrictions dobara check hongi. Tests nahi chale hain. Public PR tumhare GitHub account se jayega. Workflows chal sakte hain. Auto-merge band hai.')}</p>
+ <div id="targetStatus" aria-live="polite"></div>`:''}
+ <div class="cloud-actions review-actions">
+ ${ready?`<button class="primary" data-cloud="submit" disabled>${tr('Approve & submit PR','Approve karke PR bhejo')}</button>`:''}
+ ${['review','blocked'].includes(p.stage)?'<button data-cloud="discard">'+tr('Discard proposal','Fix hatao')+'</button>':''}</div>`;
  modal(tr('Review change','Change check karo'),body);
  if(ready)verifyTarget(p);
 }
@@ -238,7 +273,6 @@ document.addEventListener('change',e=>{
  }
  if(e.target.id==='fixMode'){const mode=e.target.value;$('#modeDetails').textContent=modeDetails(mode);$('#modeConsent').textContent=modeConsent(mode);$('#sendOK').checked=false;$('[data-cloud=generate]').disabled=true;}
  if(e.target.id==='sendOK')$('[data-cloud=generate]').disabled=!e.target.checked;
- if(e.target.id==='reviewOK')$('[data-cloud=submit]').disabled=!e.target.checked;
 });
 document.addEventListener('submit',e=>{
  if(e.target.id!=='solveForm')return;
@@ -255,13 +289,15 @@ document.addEventListener('click',async e=>{
  }
  if(action==='auto-now')return runAutopilot(true);
  if(action==='solve')return solveDialog(openItem);
- if(action==='recheck')return verifyTarget(proposal,true);
  if(action==='dashboard'){$('dialog').close();location.hash='dashboard';return}
  if(action==='saved')return detail(saved.find(i=>key(i)===b.dataset.ticket));
  if(cloudBusy)return toast('One request is already running.');
  const old=b.textContent,dialogNumber=dialogId;
  b.disabled=true;cloudBusy=true;
  try{
+  if(action==='unlink-public'){
+   await cloud('unlink-public',{});account.publicPR='available';render();return;
+  }
   if(action==='logout'){await cloud('logout',{});location.replace('/');return}
   if(action==='disconnect'){await cloud('disconnect',{});account.ai=false;setPreference('mode','basic');render();return}
   if(action==='reload'){await Promise.all([reloadBoard(),checkRepoAccess(true)]);loadError='';render();return}
@@ -276,10 +312,14 @@ document.addEventListener('click',async e=>{
    if(dialogNumber===dialogId&&$('dialog').open)previewProposal(p);else toast('Proposal ready in Dashboard.');
    await reloadBoard();if(page==='dashboard')render();return;
   }
-  if(action==='submit'&&(proposal?.auto===true||$('#reviewOK')?.checked)){
-   b.textContent='Submitting…';
-   const {id,approval,repo}=proposal;
-   const result=await cloud('submit',{id,approval,confirm:true,target:account.login+'/'+repo.split('/')[1]});
+  if(action==='submit'||action==='approve'){
+   const approved=action==='approve'?
+    pendingFixes().find(f=>f.id===b.dataset.id&&b.closest('#fixQueue')&&document.contains(b)&&!$('dialog').open):
+    (b===$('[data-cloud=submit]')&&$('dialog').open?proposal:null);
+   if(!approved?.approval||approved.stage!=='review')return;
+   b.textContent=tr('Checking and publishing…','Check karke PR bhej rahe hain…');
+   const {id,approval,repo}=approved;
+   const result=await cloud('submit',{id,approval,confirm:true,publicGrant:account.publicPR==='connected',target:account.login+'/'+repo.split('/')[1]});
    modal('Pull request submitted',external(result.url,'View on GitHub','btn primary'));
    await reloadBoard();if(page==='dashboard')render();
   }
@@ -287,7 +327,7 @@ document.addEventListener('click',async e=>{
   if($('dialog').open){
    const node=document.createElement('p');node.setAttribute('role','alert');node.textContent=err.message;
    $('#content').appendChild(node);node.scrollIntoView({block:'nearest'});
-  }else toast(err.message);
-  if(action==='submit'){b.dataset.failed='true';reloadBoard().then(()=>{if(page==='dashboard')render()}).catch(()=>{})}
- }finally{cloudBusy=false;b.disabled=!!b.dataset.failed||(action==='generate'&&!$('#sendOK')?.checked)||(action==='submit'&&!$('#reviewOK')?.checked);b.textContent=old}
+  }else if(action==='approve'){modal(tr('Submission stopped','PR ruk gaya'),'<p role="alert">'+esc(err.message)+'</p>')}else toast(err.message);
+  if(action==='submit'||action==='approve'){b.dataset.failed='true';reloadBoard().then(()=>{if(page==='dashboard')render()}).catch(()=>{})}
+ }finally{cloudBusy=false;b.disabled=!!b.dataset.failed||(action==='generate'&&!$('#sendOK')?.checked)||action==='submit'||action==='approve';b.textContent=old}
 });

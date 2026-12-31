@@ -4,7 +4,7 @@ This is pre-release software. Use the sandbox for demonstrations. Keep public di
 
 ## Online workspace
 
-The optional public Worker has its own trust boundary. See [cloud operations](docs/CLOUD.md). GitHub App user tokens are kept encrypted on the server and scoped to the authenticated session. Sessions use secure HTTP-only cookies. Guests cannot submit patches. Approval creates a public branch and pull request and can trigger repository workflows. The online model sees selected public code and issue text only after consent. Generated changes require independent review and testing.
+The optional public Worker has its own trust boundary. See [cloud operations](docs/CLOUD.md). GitHub App user tokens are kept encrypted on the server and scoped to the authenticated session. Sessions use secure HTTP-only cookies. Optional one-click publishing uses a separate GitHub OAuth app with public_repo scope. This broader public grant persists encrypted per account across sessions. Disconnect it on the dashboard and revoke it on GitHub to remove access. Fork creation requires explicit approval of the proposal. Guests cannot submit patches. Approval creates a public branch and pull request and can trigger repository workflows. The online model sees selected public code and issue text only after consent. Generated changes require independent review and testing.
 
 ## Desktop agent authority
 

@@ -5,6 +5,7 @@ import worker from '../cloud/worker.mjs';
 import test from 'node:test';
 const d=new DatabaseSync(':memory:');
 d.exec(readFileSync(new URL('../drizzle/0000_patchharbor.sql',import.meta.url),'utf8'));
+d.exec(readFileSync(new URL('../drizzle/0001_public_grants.sql',import.meta.url),'utf8'));
 const site='https://unit.invalid';
 const env={PH_VAULT:'ef'.repeat(32),PH_OWNER_ID:'17',PH_ORIGIN:site,DB:{prepare:sql=>({bind:(...args)=>{
  const p=d.prepare(sql);
@@ -143,12 +144,14 @@ test('exact approval, target, freshness, no default-branch edits or duplicate su
  assert.equal(posts.length,4);
 });
 test('ambiguous write stops and logout invalidates the old session',async()=>{
- const f=await (await visit('alice','/api/generate',{...input,account:alice.account})).json();
+ issue.number=25;
+ const f=await (await visit('alice','/api/generate',{...input,number:issue.number,account:alice.account})).json();
  const req={account:alice.account,id:f.id,approval:f.approval,confirm:true,target:repo.full_name};
  problem=true;
  assert.equal((await visit('alice','/api/submit',req)).status,409);
  assert.equal((await get('alice','/api/fix/'+f.id)).stage,'blocked');
  assert.equal((await visit('alice','/api/submit',req)).status,409);assert.equal(posts.length,8);
+ issue.number=15;problem=false;
  cookies.set('old',new Map(cookies.get('alice')));
  await visit('alice','/api/logout',{account:alice.account});
  assert.equal((await visit('old','/api/dashboard')).status,401);
@@ -278,4 +281,135 @@ test('Autopilot can infer one known typo in a named README without a quoted repl
  const result=await r.json();assert.equal(result.status,'ready');
  const fix=await get('bob','/api/fix/'+result.id);assert.equal(fix.content,'Welcome\n');
  assert.match(fix.summary,/known spelling mistake/);assert.equal(modelCalls,models);assert.equal(posts.length,writes);
+});
+
+test('declines repeat approval from a second saved copy of the same issue',async()=>{
+ d.exec("DELETE FROM ph_limit WHERE action IN ('generate','submit')");
+ const user='basic',account=(await get(user,'/api/me')).user.account;
+ issue.number=15;issue.title='Fix typo in README.md';issue.body='Replace "Wlcome" with "Welcome" in README.md';
+ const fix=await (await visit(user,'/api/generate',{...input,account,mode:'basic'})).json();
+ const n=posts.length;
+ const r=await visit(user,'/api/submit',{account,id:fix.id,approval:fix.approval,confirm:true,target:'alice/demo'});
+ assert.equal(r.status,409);assert.match((await r.json()).error,/already in progress or submitted/);assert.equal(posts.length,n);
+});
+
+test('public OAuth is optional, owner-configured once, encrypted, and bound to the GitHub user',async()=>{
+ const url='/setup/publisher';
+ assert.equal((await visit('anon',url)).status,403);
+ assert.equal((await visit('bob',url)).status,403);
+ const ownerPage=await visit('basic',url);
+ const csrf=(await ownerPage.text()).match(/name="csrf" value="([\w-]+)"/)[1];
+ const setup=(origin,nonce)=>worker.fetch(new Request(site+url,{method:'POST',
+  headers:{origin,cookie:'__Host-ph-session='+cookies.get('basic').get('__Host-ph-session'),'content-type':'application/x-www-form-urlencoded'},
+  body:new URLSearchParams({csrf:nonce,client:'test-client-345',secret:'example-only-'.repeat(3)})}),env);
+ assert.equal((await setup(site,'wrong')).status,400);
+ assert.equal((await setup('https://bad.invalid',csrf)).status,403);
+ assert.equal((await setup(site,csrf)).status,303);
+ assert.equal((await setup(site,csrf)).status,409);
+ assert(!d.prepare('SELECT credential FROM ph_publisher').get().credential.includes('example-only'));
+ assert.equal((await get('bob','/api/me')).user.publicPR,'available');
+ const original=globalThis.fetch;
+ try{
+  let scope='repo',wrongUser=false;
+  globalThis.fetch=async(input,opts)=>{
+   if(new URL(input).pathname==='/login/oauth/access_token'){
+    const body=JSON.parse(opts.body);
+    assert.equal(body.client_id,'test-client-345');assert(body.code_verifier);
+    return Response.json({access_token:'example-bob-grant',scope});
+   }
+   if(opts.headers.Authorization==='Bearer example-bob-grant')return Response.json(wrongUser?owner:{id:91,login:'bob'});
+   return original(input,opts);
+  };
+  async function attempt(){
+   const first=await visit('bob','/auth/publish');
+   const target=new URL(first.headers.get('location'));
+   assert.equal(target.searchParams.get('scope'),'public_repo');
+   assert.equal(target.searchParams.get('login'),'bob');
+   const cb='/auth/published?code=example&state='+target.searchParams.get('state');
+   assert.equal((await visit('basic',cb)).status,403);
+   return (await visit('bob',cb)).status;
+  }
+  assert.equal(await attempt(),403);
+  scope='public_repo';wrongUser=true;
+  assert.equal(await attempt(),403);wrongUser=false;
+  assert.equal(await attempt(),303);
+  assert.equal((await get('bob','/api/me')).user.publicPR,'connected');
+  assert.equal((await get('basic','/api/me')).user.publicPR,'available');
+  assert(!JSON.stringify(await get('bob','/api/me')).includes('example-bob-grant'));
+  assert(!d.prepare("SELECT credential FROM ph_publisher WHERE account='gh:91'").get().credential.includes('example-bob-grant'));
+ }finally{globalThis.fetch=original}
+});
+
+test('one explicit approval creates a public fork at most once, reuses it and only writes the reviewed patch',async()=>{
+ const original=globalThis.fetch,mutations=[];
+ const dest='/repos/bob/demo',target='bob/demo';
+ const fork={id:70,fork:true,owner:{id:91,login:'bob'},private:false,full_name:target,parent:{id:repo.id},permissions:{push:true}};
+ let head,ready=false,denied=false,policyBlocked=false,readiness=0;
+ repo.name='demo';
+ globalThis.fetch=async(input,opts)=>{
+  const url=new URL(input),path=url.pathname;
+  if(opts.headers.Authorization!=='Bearer example-bob-grant')return original(input,opts);
+  if(path==='/user')return Response.json(fork.owner);
+  if(path===dest)return head?Response.json(head):new Response(null,{status:404});
+  if(path===dest+'/git/commits/'+a){
+   readiness++;
+   if(!ready){ready=true;return new Response(null,{status:404})}
+   return Response.json({sha:a});
+  }
+  if(policyBlocked&&path===base+'/contents/README.md'){
+   const body='No automated contributions';
+   return Response.json({type:'file',encoding:'base64',size:body.length,content:btoa(body),sha:b});
+  }
+  if(opts.method==='POST'){
+   const body=JSON.parse(opts.body);mutations.push({path,body});
+   if(path===base+'/forks'){
+    if(denied)return new Response(null,{status:403});
+    head=fork;return Response.json(fork,{status:202});
+   }
+   if(path===dest+'/git/trees'||path===dest+'/git/commits')return Response.json({sha:b});
+   if(path===dest+'/git/refs')return Response.json({object:{sha:b}});
+   if(path===base+'/pulls')return Response.json({number:36});
+   throw Error('Unapproved write');
+  }
+  return original(input,opts);
+ };
+ try{
+  const prepare=async(number)=>{
+   issue.number=number;issue.body='Replace "Wlcome" with "Welcome" in README.md';
+   const r=await visit('bob','/api/generate',{...input,number,mode:'basic',account:bob.account});
+   assert.equal(r.status,200);
+   const f=await r.json();
+   return {id:f.id,account:bob.account,approval:f.approval,target,confirm:true,publicGrant:true};
+  };
+  const submit=async x=>{
+   d.exec("DELETE FROM ph_limit WHERE action='submit'");
+   return visit('bob','/api/submit',x);
+  };
+  let request=await prepare(30);
+  assert.equal((await submit({...request,confirm:false})).status,403);
+  assert.equal((await submit({...request,target:'mallory/demo'})).status,409);
+  policyBlocked=true;assert.equal((await submit(request)).status,422);policyBlocked=false;
+  for(head of [{...fork,private:true},{...fork,parent:{id:1}},{...fork,owner},{...fork,permissions:{push:false}}]){
+   assert([403,409].includes((await submit(request)).status));
+  }
+  assert.equal(mutations.length,0);head=null;
+  const results=await Promise.all([submit(request),submit(request)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+  assert.deepEqual(mutations.map(m=>m.path),[base+'/forks',dest+'/git/trees',dest+'/git/commits',dest+'/git/refs',base+'/pulls']);
+  assert.equal(readiness,2);assert.equal(mutations[0].body.default_branch_only,true);
+  assert.equal(mutations[1].body.tree[0].content,'Welcome\n');
+  assert.equal(mutations[4].body.head,'bob:'+mutations[3].body.ref.slice(11));
+  assert.equal(mutations[4].body.base,'main');
+  assert.equal((await submit(request)).status,409);
+  const second=await prepare(31);
+  assert.equal((await submit(second)).status,200);assert.equal(mutations.length,9);
+  assert.equal(mutations.filter(m=>m.path===base+'/forks').length,1);
+  head=null;denied=true;
+  const third=await prepare(32);
+  assert.equal((await submit(third)).status,409);
+  assert.equal(mutations.length,10);
+  assert.equal((await get('bob','/api/fix/'+third.id)).stage,'review');
+  assert.equal((await visit('bob','/api/unlink-public',{account:bob.account})).status,200);
+  assert.equal((await submit(third)).status,403);assert.equal(mutations.length,10);
+ }finally{globalThis.fetch=original}
 });

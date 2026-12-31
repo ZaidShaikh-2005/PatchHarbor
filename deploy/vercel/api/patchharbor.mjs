@@ -2,8 +2,8 @@
 const worker='https://patchharbor-zaid.fancythistle128.chatgpt.site';
 const safety={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'};
 const deny=(status,error)=>Response.json({error},{status,headers:safety});
-const readRoute=/^(?:api\/(?:me|dashboard|access|fix\/[\w-]{43})|auth\/(?:github|authorized|ai|model))$/;
-const writeRoute=/^api\/(?:logout|save|disconnect|discard|generate|autoscan|submit)$/;
+const readRoute=/^(?:api\/(?:me|dashboard|access|fix\/[\w-]{43})|auth\/(?:github|authorized|publish|published|ai|model))$/;
+const writeRoute=/^api\/(?:logout|save|unlink-public|disconnect|discard|generate|autoscan|submit)$/;
 export default {
  async fetch(request){
   try{

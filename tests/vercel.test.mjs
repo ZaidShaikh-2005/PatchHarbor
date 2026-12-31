@@ -9,6 +9,7 @@ const site='https://patchharbor-zaid.fancythistle128.chatgpt.site';
 const front='https://project-test.vercel.app';
 const db=new DatabaseSync(':memory:');
 db.exec(readFileSync(new URL('../drizzle/0000_patchharbor.sql',import.meta.url),'utf8'));
+db.exec(readFileSync(new URL('../drizzle/0001_public_grants.sql',import.meta.url),'utf8'));
 const env={PH_ORIGIN:site,PH_VERCEL_ORIGIN:front,PH_VAULT:'aa'.repeat(32),GITHUB_CLIENT_ID:'sample',GITHUB_CLIENT_SECRET:'example',
  DB:{prepare(sql){return {bind(...args){const p=db.prepare(sql);return {first:()=>p.get(...args),run:()=>({meta:p.run(...args)}),all:()=>({results:p.all(...args)})}}}},batch:qs=>qs.map(q=>q.run())}};
 let writes=0,apiRequests=0;
@@ -23,6 +24,10 @@ globalThis.fetch=async (input,options)=>{
  }
  if(url.href==='https://github.com/login/oauth/access_token'){
   const body=JSON.parse(options.body);
+  if(body.client_id==='oauth-demo'){
+   assert.equal(body.redirect_uri,site+'/auth/published');assert(body.code_verifier);
+   return Response.json({access_token:'mock-public',scope:'public_repo'});
+  }
   assert.equal(body.redirect_uri,site+'/auth/authorized');assert(body.code_verifier);
   return Response.json({access_token:'mock-token',expires_in:3600});
  }
@@ -77,5 +82,31 @@ test('Gateway rejects unknown targets, cross-origin writes, invalid state and fo
  assert.equal((await send('/auth/authorized?state=bogus&code=example')).status,403);
  const r=await worker.fetch(new Request(site+'/auth/authorized?state=vc.'+'z'.repeat(43)+'&code=example'),{...env,PH_VERCEL_ORIGIN:'https://evil.example'});
  assert.equal(r.status,503);assert.equal(r.headers.get('location'),null);
+ assert.equal(writes,0);
+});
+test('Vercel public approval opt-in follows PKCE, preserves login and never publishes on callback',async()=>{
+ env.PH_PUBLIC_ID='oauth-demo';env.PH_PUBLIC_SECRET='mock-not-real';
+ const first=await send('/auth/github');
+ const state=new URL(first.headers.get('location')).searchParams.get('state');
+ const signed=await send('/auth/authorized?state='+state+'&code=demo',cookie(first,'flow'));
+ const session=cookie(signed,'session');
+ const me=async()=>(await (await send('/api/me',session)).json()).user;
+ const user=await me();
+ assert.equal(user.publicPR,'available');
+ const auth=await send('/auth/publish',session);
+ const url=new URL(auth.headers.get('location'));
+ assert.equal(url.searchParams.get('scope'),'public_repo');
+ assert.equal(url.searchParams.get('redirect_uri'),site+'/auth/published');
+ assert.equal(url.searchParams.get('code_challenge_method'),'S256');
+ assert(!url.search.includes('mock-not-real'));
+ const cb='/auth/published?state='+url.searchParams.get('state')+'&code=demo';
+ const relay=await worker.fetch(new Request(site+cb),env);
+ assert.equal(relay.headers.get('location'),front+cb);
+ assert.equal((await send(cb,session)).status,403);
+ assert.equal((await send(cb,session+'; '+cookie(auth,'flow'))).status,303);
+ assert.equal((await me()).publicPR,'connected');
+ assert.equal((await send('/api/unlink-public',session,{account:user.account})).status,200);
+ assert.equal((await me()).publicPR,'available');
+ assert.equal((await send('/setup/publisher',session)).status,404);
  assert.equal(writes,0);
 });

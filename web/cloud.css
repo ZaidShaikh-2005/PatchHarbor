@@ -11,7 +11,11 @@
 .confirm{display:flex;gap:10px;align-items:start;margin:16px 0;cursor:pointer}
 .confirm input{width:19px;height:19px;accent-color:var(--accent);flex:none}
 .change{max-height:44vh}
-#content [data-cloud=discard]{margin:10px 0 0 6px}
+#targetStatus{font-size:1rem;line-height:1.45;padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:9px;margin-block:12px;overflow-wrap:anywhere}
+#targetStatus .btn{margin-top:8px}
+#content .review-actions{align-items:stretch;gap:10px;flex-wrap:wrap}
+#content .review-actions button{margin:0;min-height:44px}
+#content button[hidden]{display:none}
 #content [role=alert]{color:var(--red)}
 #content button:disabled{cursor:not-allowed}
 #content summary{cursor:pointer;color:var(--accent)}
@@ -30,3 +34,10 @@
 .auto-status{display:flex;gap:10px;align-items:center;min-height:48px;padding:10px;border:1px solid var(--line);border-radius:8px}
 .auto-status i{width:9px;height:9px;border-radius:50%;background:var(--green);flex:none}.auto-status i.scanning{animation:ph-pulse 1.4s infinite}
 @keyframes ph-pulse{50%{opacity:.25}}.history>summary{color:var(--muted);cursor:pointer;padding:10px 0}
+
+.queued-fix{display:grid;gap:12px;min-width:0;padding-block:18px;border-top:1px solid var(--line)}
+.queued-fix pre{max-width:100%;min-width:0;overflow:auto;font-size:.9rem;line-height:1.55;margin:0;padding:14px;background:var(--card);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
+.queued-fix .plus{color:var(--green)}.queued-fix .minus{color:var(--red)}
+.queued-fix summary{cursor:pointer;color:var(--accent)}
+.queued-fix .cloud-actions{margin:0}.queued-fix button{min-height:44px}
+.queued-fix .line{flex-wrap:wrap}
