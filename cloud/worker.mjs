@@ -100,10 +100,52 @@ async function publisherConfig(env){
 async function publisherRow(env,u){
  return stmt(env,'SELECT credential FROM ph_publisher WHERE account=? AND (expires IS NULL OR expires>?)',u.account,now()).first();
 }
+const reconnectPublic='Public GitHub access expired. Reload and enable one-click PRs again.';
+async function packGrant(env,u,t){
+ check(typeof t.access_token==='string'&&t.access_token&&t.scope?.trim()==='public_repo','Only the public_repo permission is supported. Check the authorization on GitHub.',403);
+ const deadline=seconds=>{
+  check(Number.isSafeInteger(seconds)&&seconds>0&&Number.isSafeInteger(now()+seconds),reconnectPublic,403);
+  return now()+seconds;
+ };
+ const until=t.expires_in===undefined?null:deadline(t.expires_in);
+ const refresh=until&&typeof t.refresh_token==='string'?t.refresh_token:null;
+ const expires=refresh?deadline(t.refresh_token_expires_in):until;
+ const boxed=await cipher(env,'public:'+u.account,{access:t.access_token,refresh,until});
+ return {boxed,expires};
+}
+async function forgetGrant(env,u,credential){
+ await stmt(env,'DELETE FROM ph_publisher WHERE account=? AND credential=?',u.account,credential).run();
+}
 async function publishingToken(env,u){
  const row=await publisherRow(env,u);
  check(row,'Connect public GitHub access before approving this PR.',403);
- return open(env,'public:'+u.account,row.credential);
+ const key='public:'+u.account;
+ const grant=await open(env,key,row.credential);
+ if(typeof grant==='string')return {token:grant,credential:row.credential};
+ if(!grant.refresh||grant.until>now()+90)return {token:grant.access,credential:row.credential};
+ // A refresh token can only be used once. Claim it without blocking a disconnect.
+ const busy='GitHub access is being renewed. Reload and review the proposal again.';
+ check(!grant.renewing||grant.renewing<now(),busy,409);
+ const app=await publisherConfig(env);
+ check(app,reconnectPublic,403);
+ const lock=await cipher(env,key,{...grant,renewing:now()+45});
+ const claimed=await stmt(env,'UPDATE ph_publisher SET credential=? WHERE account=? AND credential=?',lock,u.account,row.credential).run();
+ check(claimed.meta.changes===1,busy,409);
+ try{
+  const t=await apiFetch('https://github.com/login/oauth/access_token',{method:'POST',body:{
+   client_id:app.id,client_secret:app.secret,grant_type:'refresh_token',refresh_token:grant.refresh}});
+  check(!t.error,reconnectPublic,403);
+  const {boxed,expires}=await packGrant(env,u,t);
+  const viewer=await git('/user',t.access_token);
+  check('gh:'+viewer.id===u.account&&viewer.login===u.login,reconnectPublic,403);
+  const saved=await stmt(env,'UPDATE ph_publisher SET credential=?,expires=? WHERE account=? AND credential=?',boxed,expires,u.account,lock).run();
+  check(saved.meta.changes===1,'GitHub access changed. Review the proposal again.',409);
+  return {token:t.access_token,credential:boxed};
+ }catch(e){
+  if(e.status===403||e.status===401)await forgetGrant(env,u,lock);
+  else await stmt(env,'UPDATE ph_publisher SET credential=? WHERE account=? AND credential=?',row.credential,u.account,lock).run();
+  throw e;
+ }
 }
 async function setupPublisher(req,env){
  const u=await identity(req,env);
@@ -119,6 +161,8 @@ async function setupPublisher(req,env){
    <label class="field">OAuth client secret<input type="password" autocomplete="new-password" name="secret" required maxlength="256"></label>
    <button class="primary">Save encrypted configuration</button></form>`);
   response.headers.set('content-security-policy',"default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+  // A no-referrer form POST would carry Origin: null. Keep the exact origin check.
+  response.headers.set('referrer-policy','same-origin');
   return response;
  }
  check(req.method==='POST'&&req.headers.get('origin')===env.PH_ORIGIN&&req.headers.get('content-type')?.split(';')[0]==='application/x-www-form-urlencoded','Use the owner setup form.',403);
@@ -142,12 +186,9 @@ async function publicOAuth(req,env,url,u,viaVercel){
  const f=await verifyFlow(req,env,url,'publish',u.sid);
  const t=await apiFetch('https://github.com/login/oauth/access_token',{method:'POST',body:{
   client_id:app.id,client_secret:app.secret,code:url.searchParams.get('code'),redirect_uri,code_verifier:f.verifier}});
- check(t.access_token&&t.scope?.trim()==='public_repo','Only the public_repo permission is supported. Check the authorization on GitHub.',403);
+ const {boxed,expires}=await packGrant(env,u,t);
  const viewer=await git('/user',t.access_token);
  check('gh:'+viewer.id===u.account&&viewer.login===u.login,'Connect the same GitHub account you used to sign in.',403);
- const expires=t.expires_in===undefined?null:now()+Number(t.expires_in);
- check(expires===null||Number.isSafeInteger(expires)&&expires>now(),'GitHub authorization expired.',403);
- const boxed=await cipher(env,'public:'+u.account,t.access_token);
  await stmt(env,`INSERT INTO ph_publisher(account,credential,expires) VALUES(?,?,?)
   ON CONFLICT(account) DO UPDATE SET credential=excluded.credential,expires=excluded.expires`,u.account,boxed,expires).run();
  return redirect('/#dashboard',cookie('flow','',0));
@@ -361,7 +402,7 @@ export default {
    const status=e instanceof Problem?e.status:503;
    response=new URL(req.url).pathname.startsWith('/api/')?Response.json({error:msg},{status}):notice('Connection incomplete','<p>'+escapeHTML(msg)+'</p>',status);
   }
-  for(const [k,v] of Object.entries(noStore))response.headers.set(k,v);
+  for(const [k,v] of Object.entries(noStore))if(k!=='referrer-policy'||!response.headers.has(k))response.headers.set(k,v);
   return response;
  }
 };
@@ -661,13 +702,14 @@ async function submit(env,u,x){
  check(x.approval===p.approval&&u.login===p.login&&allowedPath(p.path),'The proposal or account changed. Review again.',409);
  await quota(env,u,'submit',6);
  const delegated=x.publicGrant===true;
- const token=delegated?await publishingToken(env,u):await open(env,'github:'+u.sid,u.credential);
+ const grant=delegated?await publishingToken(env,u):null;
+ const token=delegated?grant.token:await open(env,'github:'+u.sid,u.credential);
  let viewer;
  try{viewer=await git('/user',token)}
  catch(e){
   if(delegated&&e.status===401){
-   await stmt(env,'DELETE FROM ph_publisher WHERE account=?',u.account).run();
-   throw new Problem('Public GitHub access expired. Reload and enable one-click PRs again.',403);
+   await forgetGrant(env,u,grant.credential);
+   throw new Problem(reconnectPublic,403);
   }
   throw e;
  }

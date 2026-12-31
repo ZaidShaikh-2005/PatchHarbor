@@ -298,12 +298,15 @@ test('public OAuth is optional, owner-configured once, encrypted, and bound to t
  assert.equal((await visit('anon',url)).status,403);
  assert.equal((await visit('bob',url)).status,403);
  const ownerPage=await visit('basic',url);
+ assert.equal(ownerPage.headers.get('referrer-policy'),'same-origin');
+ assert.equal((await visit('anon',url)).headers.get('referrer-policy'),'no-referrer');
  const csrf=(await ownerPage.text()).match(/name="csrf" value="([\w-]+)"/)[1];
  const setup=(origin,nonce)=>worker.fetch(new Request(site+url,{method:'POST',
   headers:{origin,cookie:'__Host-ph-session='+cookies.get('basic').get('__Host-ph-session'),'content-type':'application/x-www-form-urlencoded'},
   body:new URLSearchParams({csrf:nonce,client:'test-client-345',secret:'example-only-'.repeat(3)})}),env);
  assert.equal((await setup(site,'wrong')).status,400);
  assert.equal((await setup('https://bad.invalid',csrf)).status,403);
+ assert.equal((await setup('null',csrf)).status,403);
  assert.equal((await setup(site,csrf)).status,303);
  assert.equal((await setup(site,csrf)).status,409);
  assert(!d.prepare('SELECT credential FROM ph_publisher').get().credential.includes('example-only'));
@@ -315,7 +318,7 @@ test('public OAuth is optional, owner-configured once, encrypted, and bound to t
    if(new URL(input).pathname==='/login/oauth/access_token'){
     const body=JSON.parse(opts.body);
     assert.equal(body.client_id,'test-client-345');assert(body.code_verifier);
-    return Response.json({access_token:'example-bob-grant',scope});
+    return Response.json({access_token:'example-bob-grant',scope,expires_in:30,refresh_token:'example-bob-refresh',refresh_token_expires_in:6000});
    }
    if(opts.headers.Authorization==='Bearer example-bob-grant')return Response.json(wrongUser?owner:{id:91,login:'bob'});
    return original(input,opts);
@@ -337,6 +340,7 @@ test('public OAuth is optional, owner-configured once, encrypted, and bound to t
   assert.equal((await get('basic','/api/me')).user.publicPR,'available');
   assert(!JSON.stringify(await get('bob','/api/me')).includes('example-bob-grant'));
   assert(!d.prepare("SELECT credential FROM ph_publisher WHERE account='gh:91'").get().credential.includes('example-bob-grant'));
+  assert(!d.prepare("SELECT credential FROM ph_publisher WHERE account='gh:91'").get().credential.includes('example-bob-refresh'));
  }finally{globalThis.fetch=original}
 });
 
@@ -344,11 +348,18 @@ test('one explicit approval creates a public fork at most once, reuses it and on
  const original=globalThis.fetch,mutations=[];
  const dest='/repos/bob/demo',target='bob/demo';
  const fork={id:70,fork:true,owner:{id:91,login:'bob'},private:false,full_name:target,parent:{id:repo.id},permissions:{push:true}};
- let head,ready=false,denied=false,policyBlocked=false,readiness=0;
+ let head,ready=false,denied=false,policyBlocked=false,readiness=0,renewals=0;
  repo.name='demo';
  globalThis.fetch=async(input,opts)=>{
   const url=new URL(input),path=url.pathname;
-  if(opts.headers.Authorization!=='Bearer example-bob-grant')return original(input,opts);
+  if(path==='/login/oauth/access_token'){
+   const body=JSON.parse(opts.body);
+   assert.equal(url.origin,'https://github.com');assert.equal(body.grant_type,'refresh_token');
+   assert.equal(body.client_id,'test-client-345');assert.equal(body.refresh_token,'example-bob-refresh');
+   renewals++;
+   return Response.json({access_token:'example-rotated',scope:'public_repo',expires_in:3600,refresh_token:'example-next',refresh_token_expires_in:6000});
+  }
+  if(opts.headers.Authorization!=='Bearer example-rotated')return original(input,opts);
   if(path==='/user')return Response.json(fork.owner);
   if(path===dest)return head?Response.json(head):new Response(null,{status:404});
   if(path===dest+'/git/commits/'+a){
@@ -387,7 +398,10 @@ test('one explicit approval creates a public fork at most once, reuses it and on
   };
   let request=await prepare(30);
   assert.equal((await submit({...request,confirm:false})).status,403);
+  assert.equal(renewals,0);
   assert.equal((await submit({...request,target:'mallory/demo'})).status,409);
+  assert.equal(renewals,1);
+  assert.doesNotMatch(d.prepare("SELECT credential FROM ph_publisher WHERE account='gh:91'").get().credential,/example-rotated|example-next/);
   policyBlocked=true;assert.equal((await submit(request)).status,422);policyBlocked=false;
   for(head of [{...fork,private:true},{...fork,parent:{id:1}},{...fork,owner},{...fork,permissions:{push:false}}]){
    assert([403,409].includes((await submit(request)).status));
@@ -411,5 +425,6 @@ test('one explicit approval creates a public fork at most once, reuses it and on
   assert.equal((await get('bob','/api/fix/'+third.id)).stage,'review');
   assert.equal((await visit('bob','/api/unlink-public',{account:bob.account})).status,200);
   assert.equal((await submit(third)).status,403);assert.equal(mutations.length,10);
+  assert.equal(renewals,1);
  }finally{globalThis.fetch=original}
 });
