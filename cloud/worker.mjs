@@ -369,7 +369,7 @@ async function resolveDestination(source,reader,expectedId){
  if(!delegated)return blocked('connect');
  return {kind:'new',target,destinationId:null,sizeKB,delegated};
 }
-async function enrichQueue(env,u,fixes){
+async function enrichQueue(env,u,fixes,refreshIssues=false){
  const work=fixes.filter(f=>f.stage==='review'&&f.approval&&f.created>now()-86400&&validRepo(f.repo));
  if(!u.github||!work.length)return fixes;
  const unknown={kind:'unknown',reason:'unavailable'};
@@ -387,8 +387,17 @@ async function enrichQueue(env,u,fixes){
    byRepo.set(key,resolveDestination(f.repo,reader,f.repoId).catch(()=>unknown));
   }
  }
- await Promise.all(work.map(async f=>{
+ await Promise.all(work.map(async (f,index)=>{
   if(!f.route)f.route=await byRepo.get(f.repo+'@'+f.repoId)||unknown;
+  // An open issue can close between generation and review. Keep its draft in
+  // history with no approval control. The submit endpoint still rechecks it.
+  if(refreshIssues&&index<10&&f.route!==unknown&&f.route.reason!=='changed'&&Number.isSafeInteger(f.number)){
+   const live=await git('/repos/'+f.repo+'/issues/'+f.number,reader.token).catch(()=>null);
+   if(live?.number===f.number&&live.state==='closed'){
+    f.stage='closed';delete f.approval;
+    f.summary='This GitHub issue has closed. The draft is kept for reference only.';
+   }
+  }
  }));
  return fixes;
 }
@@ -438,9 +447,9 @@ async function api(req,env,path){
    const draft=JSON.parse(preview);
    if(draftProblem(draft))return {...item,stage:'blocked'};
    const {repo,repoId,base,branch,sha,login,diff,body,approval,summary}=draft;
-   return {...item,repo,repoId,base,branch,sha,login,diff,body,approval,summary};
+   return {...item,repo,repoId,base,branch,sha,login,diff,body,approval,summary,number:draft.number};
   });
-  return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:await enrichQueue(env,u,rows)});
+  return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:await enrichQueue(env,u,rows,true)});
  }
  if(req.method==='GET'&&/^\/api\/fix\/[\w-]{43}$/.test(path)&&u.github){
   const row=await stmt(env,'SELECT * FROM ph_fix WHERE id=? AND account=? AND stage!=\'discarded\'',path.split('/').pop(),u.account).first();
@@ -448,7 +457,7 @@ async function api(req,env,path){
   const fix={...JSON.parse(row.data),id:row.id,stage:row.stage,created:row.created,result:row.result};
   const problem=fix.stage==='review'&&draftProblem(fix);
   if(problem){fix.stage='blocked';fix.summary=problem;delete fix.approval}
-  await enrichQueue(env,u,[fix]);
+  await enrichQueue(env,u,[fix],true);
   if(fix.stage==='submitted')fix.cleanup=await cleanupReview(env,u,fix);
   return json(fix);
  }
@@ -813,14 +822,35 @@ const groupFormat={type:'json_schema',json_schema:{name:'linked_edits',strict:tr
    type:'object',additionalProperties:false,properties:rangeFields,required:Object.keys(rangeFields)
   }}
  }}}};
+// A model may repeat surrounding lines. Use a bounded longest common
+// subsequence to keep those lines as context in both the diff and budget.
+function changedRuns(lines,{lo,hi,added}){
+ const n=hi-lo,m=added.length;
+ if(m>n+80)throw new RetryModel('The edit exceeds the 80-line limit. Make a smaller change.');
+ const keep=Array.from({length:n+1},()=>new Uint16Array(m+1));
+ for(let i=n-1;i>=0;i--)for(let j=m-1;j>=0;j--){
+  keep[i][j]=lines[lo+i]===added[j]?1+keep[i+1][j+1]:Math.max(keep[i+1][j],keep[i][j+1]);
+ }
+ const runs=[];
+ let i=0,j=0;
+ while(i<n||j<m){
+  if(i<n&&j<m&&lines[lo+i]===added[j]){i++;j++;continue}
+  const start=i,offset=j;
+  while((i<n||j<m)&&!(i<n&&j<m&&lines[lo+i]===added[j])){
+   if(i===n||j<m&&keep[i][j+1]>keep[i+1][j])j++;
+   else i++;
+  }
+  runs.push({lo:lo+start,hi:lo+i,added:added.slice(offset,j)});
+ }
+ return runs;
+}
 // Validate all ranges against the same snapshot before building one proposal.
 // No partial draft if any change is outside what the model actually saw.
 function applyRanges(file,edits,summary){
  if(!file||!Array.isArray(edits)||!edits.length||edits.length>4||typeof summary!=='string')
   throw new RetryModel('Expected up to four linked changes in one source file.');
  const eol=file.content.includes('\r\n')?'\r\n':'\n',lines=file.content.split(eol);
- const changes=[];
- let cost=0,chars=0;
+ const original=[];
  for(const part of edits){
   const {start_line:start,end_line:end,replacement}=part||{};
   if(!Number.isInteger(start)||!Number.isInteger(end)||end<start||end-start>=80||
@@ -832,12 +862,15 @@ function applyRanges(file,edits,summary){
   const added=replacement.replace(/\r?\n$/,'').split(/\r?\n/),after=added.join(eol);
   if(!before.trim()||before===after||before.length>3500||after.length>4000)throw new RetryModel('The replacement was unchanged or too large.');
   validateText(after,'the proposed edit',!docPath(file.path));
-  cost+=hi-lo+added.length;chars+=after.length;
-  changes.push({lo,hi,added});
+  original.push({lo,hi,added});
  }
- check(cost<=80&&chars<=4000,'The proposed change needs manual review.',422);
+ original.sort((a,b)=>a.lo-b.lo);
+ if(original.some((p,i)=>i&&p.lo<original[i-1].hi))throw new RetryModel('The proposed changes overlap. Nothing was changed.');
+ const changes=original.flatMap(p=>changedRuns(lines,p));
+ const cost=changes.reduce((n,c)=>n+c.hi-c.lo+c.added.length,0);
+ if(cost>80||changes.flatMap(c=>c.added).join(eol).length>4000)
+  throw new RetryModel('The edit exceeds the 80-line or 4,000-character limit. Make a smaller change.');
  validateText(summary,'the proposed summary');
- changes.sort((a,b)=>a.lo-b.lo);
  const diff=['--- a/'+file.path,'+++ b/'+file.path],output=[];
  let cursor=0;
  for(let i=0;i<changes.length;){
@@ -958,7 +991,7 @@ async function aiEdit(files,text,modelKey){
   const input={issue:text.slice(0,4500),files:visible.map(({path,numbered})=>({path,content:numbered}))};
   const linked=visible[0].multiple&&!plain;
   let guidance='';
-  if(linked&&visible[0].path.endsWith('.py'))guidance='For a CLI flag include a separate edit in the command handler using the option and a separate edit in the parser. Keep original leading spaces including on the FIRST line. Replace the fewest possible lines. Keep old flags working and use data keys actually defined in helper files.';
+  if(linked&&visible[0].path.endsWith('.py'))guidance='For a CLI flag include a separate edit in the command handler using the option and a separate edit in the parser. Preserve original leading spaces on EVERY line. Avoid replacing a whole function. Insert near the existing output branch. Preserve the old default behavior and use only data keys defined in helper files. Keep the solution compact.';
   if(linked&&visible[0].path.endsWith('.html'))guidance='For a filter include the markup, filtering logic and event listener. Use the hidden property for conditional visibility without inline display:none. Check both enabled and disabled behavior.';
   const format=linked?'Edit only the FIRST file. Other files are context only. Return JSON with path, edits (1-4 non-overlapping objects with start_line, end_line and replacement), and summary stating remaining tests. Use original line numbers even after earlier changes. Include all applicable wiring, handlers and UI or CLI options. Line numbers may have gaps. Never replace omitted lines. Maximum 80 removed plus added lines combined. Return empty edits if uncertain.':formats[Number(plain)];
   try{
@@ -977,6 +1010,8 @@ async function aiEdit(files,text,modelKey){
    return edit;
   }catch(e){
    // Fixed categories only. Never log the prompt, source, account or model output.
+   if(linked&&e instanceof RetryModel&&/80-line|too large|overlap|outside the allowed/.test(e.message))
+    feedback='Return smaller independent edits at the exact supplied line numbers. No repeated context.';
    if(e instanceof RetryModel)console.info(plain?'patch-format: fallback failed':'patch-format: retry');
    if(retry||!(e instanceof RetryModel))throw e;
   }

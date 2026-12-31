@@ -651,6 +651,13 @@ test('Distinguish UI status labels from actual repository rules before sending p
    assert.equal(r.diff.split('@@ -').length,3);
    assert(r.diff.includes('+'+one.replacement)&&r.diff.includes('+'+two.replacement));
    assert.equal((await visit('basic','/api/fix/'+r.id)).status,404);
+   task.state='closed';
+   try{
+    const detail=await get('bob','/api/fix/'+r.id);
+    assert.equal(detail.stage,'closed');assert(!detail.approval);assert.equal(detail.content,r.content);
+    const card=(await get('bob','/api/dashboard')).fixes.find(f=>f.id===r.id);
+    assert.equal(card.stage,'closed');assert(!card.approval);
+   }finally{task.state='open'}
   });
   await t.test('no guessed ranges, omitted lines, overlaps, mixed file edits, sensitive additions or excess changes',async()=>{
    for(const e of [{...two,start_line:1000,end_line:1000},one,{...two,path:name},{...two,replacement:'private key'},
@@ -673,6 +680,15 @@ test('Distinguish UI status labels from actual repository rules before sending p
    assert.match(r.error,/stay hidden/);assert.equal(requests.length,2);
    assert.match(requests[1].messages[0].content,/stay hidden/);
    assert.equal(requests[1].response_format.json_schema.name,'linked_edits');
+  });
+  await t.test('repeated context does not use the budget or obscure the changed lines',async()=>{
+   const before=template.split('\n').slice(3,65);
+   const replacement=before.map((line,i)=>i===20?'<!-- updated -->':line).join('\n');
+   const r=await run({...group,edits:[{start_line:4,end_line:65,replacement},two]});
+   assert.equal(r.stage,'review',r.error);
+   assert.equal(r.content.split('\n')[23],'<!-- updated -->');
+   assert.equal(r.diff.split('\n').filter(l=>l.startsWith('+')&&!l.startsWith('+++')).length,2);
+   assert(r.diff.includes('+'+two.replacement));
   });
   await t.test('CLI output and command parser are both included with original numbering',async()=>{
    task.body='Add a format for '+String.fromCharCode(96)+'progress'+String.fromCharCode(96)+' in src/cli.py';
