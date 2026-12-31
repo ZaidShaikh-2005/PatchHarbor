@@ -311,6 +311,97 @@ async function installationAccess(env,u,token,target=''){
  }
  return {repos,status:more?'partial':repos.length?'ready':'empty',manage:'https://github.com/settings/installations/'+inst.id};
 }
+// Permission results are short-lived. Never persist them in a proposal or
+// infer write access from the login, the issue author, or a public repository.
+function activeRepo(r){
+ return !!r&&r.private===false&&!r.disabled&&!r.archived&&Number.isSafeInteger(r.id)&&validRepo(r.full_name);
+}
+const repoSize=r=>Number.isSafeInteger(r?.size)&&r.size>=0?r.size:null;
+async function routeReader(env,u){
+ const delegated=!!await publisherRow(env,u);
+ const grant=delegated?await publishingToken(env,u):null;
+ const token=grant?grant.token:await open(env,'github:'+u.sid,u.credential);
+ let viewer;
+ try{viewer=await git('/user',token)}
+ catch(e){
+  if(delegated&&e.status===401)await forgetGrant(env,u,grant.credential);
+  throw e;
+ }
+ check('gh:'+viewer.id===u.account&&viewer.login===u.login,'Reconnect GitHub.',403);
+ const installed=delegated?null:(await installationAccess(env,u,token)).repos;
+ return {viewer,token,delegated,installed};
+}
+async function resolveDestination(source,reader,expectedId){
+ const {token,viewer,delegated,installed}=reader;
+ const repo=await git('/repos/'+source,token);
+ const sizeKB=repoSize(repo);
+ const blocked=reason=>({kind:'unknown',reason,sizeKB});
+ if(!activeRepo(repo)||repo.full_name!==source||repo.id!==expectedId)return blocked('changed');
+ const usable=name=>delegated||installed.includes(name);
+ if(repo.permissions?.push===true){
+  if(!usable(source))return blocked('connect');
+  return {kind:'direct',target:source,destinationId:repo.id,sizeKB,delegated};
+ }
+ if(repo.permissions?.push!==false||repo.owner?.id===viewer.id)return blocked('permission');
+ const target=viewer.login+'/'+source.split('/')[1];
+ if(!validRepo(target)||target.toLowerCase()===source.toLowerCase())return blocked('permission');
+ const head=await git('/repos/'+target,token,{allowMissing:true});
+ if(head){
+  try{verifyFork(head,viewer,repo,target)}catch{return blocked('conflict')}
+  if(!usable(target))return blocked('connect');
+  return {kind:'reuse',target,destinationId:head.id,sizeKB,delegated};
+ }
+ if(repo.allow_forking===false)return blocked('disabled');
+ if(!delegated)return blocked('connect');
+ return {kind:'new',target,destinationId:null,sizeKB,delegated};
+}
+async function enrichQueue(env,u,fixes){
+ const work=fixes.filter(f=>f.stage==='review'&&f.approval&&f.created>now()-86400&&validRepo(f.repo));
+ if(!u.github||!work.length)return fixes;
+ const unknown={kind:'unknown',reason:'unavailable'};
+ const byRepo=new Map();
+ let reader;
+ try{
+  await quota(env,u,'route-check',120);
+  reader=await routeReader(env,u);
+ }catch{for(const f of work)f.route=unknown;return fixes}
+ // Bound the number of lookups even when many manual issues are pending.
+ for(const f of work){
+  const key=f.repo+'@'+f.repoId;
+  if(f.login!==reader.viewer.login){f.route={kind:'unknown',reason:'changed'};continue}
+  if(!byRepo.has(key)&&byRepo.size<10){
+   byRepo.set(key,resolveDestination(f.repo,reader,f.repoId).catch(()=>unknown));
+  }
+ }
+ await Promise.all(work.map(async f=>{
+  if(!f.route)f.route=await byRepo.get(f.repo+'@'+f.repoId)||unknown;
+ }));
+ return fixes;
+}
+
+// Only offer a link to inspect a fork that PatchHarbor created. Never request
+// delete_repo or perform a deletion. GitHub remains the final decision point.
+async function cleanupReview(env,u,p){
+ if(!p.createdForkId||!p.prNumber||!validRepo(p.destination)||p.login!==u.login)return null;
+ try{
+  const {token,viewer}=await routeReader(env,u);
+  const root='/repos/'+p.repo, dest='/repos/'+p.destination;
+  const pr=await git(root+'/pulls/'+p.prNumber,token);
+  if(pr.merged!==true||!pr.merged_at||pr.base?.repo?.id!==p.repoId||
+    pr.head?.repo?.id!==p.createdForkId||pr.head.ref!==p.branch||pr.head.sha!==p.submittedSha)return null;
+  const fork=await git(dest,token);
+  if(fork.id!==p.createdForkId||fork.permissions?.admin!==true||fork.open_issues_count!==0)return null;
+  verifyFork(fork,viewer,{id:p.repoId},p.destination);
+  const openPRs=await git(root+'/pulls?state=open&per_page=100',token);
+  if(!Array.isArray(openPRs)||openPRs.length>=100||openPRs.some(r=>!r.head?.repo||r.head.repo.id===fork.id))return null;
+  const branches=await git(dest+'/branches?per_page=100',token);
+  if(!Array.isArray(branches)||!branches.length||branches.some(b=>
+    !(b.name===p.base&&b.commit?.sha===p.sha||b.name===p.branch&&b.commit?.sha===p.submittedSha)))return null;
+  const pending=await stmt(env,"SELECT id FROM ph_fix WHERE account=? AND id!=? AND stage IN ('review','submitting','blocked') AND json_extract(data,'$.repoId')=? LIMIT 1",u.account,p.id,p.repoId).first();
+  return pending?null:p.destination;
+ }catch{return null}
+}
+
 async function api(req,env,path){
  const u=await identity(req,env);
  if(req.method==='GET'&&path==='/api/me'){
@@ -328,16 +419,20 @@ async function api(req,env,path){
  if(req.method==='GET'&&path==='/api/dashboard'){
   const saved=await stmt(env,'SELECT data FROM ph_saved WHERE account=? ORDER BY updated DESC LIMIT 200',u.account).all();
   const fixes=await stmt(env,'SELECT id,ticket,stage,created,result,CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN data ELSE NULL END preview,json_extract(data,\'$.title\') title,json_extract(data,\'$.mode\') mode,json_extract(data,\'$.auto\') auto FROM ph_fix WHERE account=? AND stage!=\'discarded\' ORDER BY CASE WHEN stage=\'review\' AND created>unixepoch()-86400 THEN 0 ELSE 1 END, created DESC LIMIT 30',u.account).all();
-  return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:fixes.results.map(({preview,...item})=>{
+  const rows=fixes.results.map(({preview,...item})=>{
    if(!preview)return item;
-   const {repo,base,branch,sha,login,diff,body,approval,summary}=JSON.parse(preview);
-   return {...item,repo,base,branch,sha,login,diff,body,approval,summary};
-  })});
+   const {repo,repoId,base,branch,sha,login,diff,body,approval,summary}=JSON.parse(preview);
+   return {...item,repo,repoId,base,branch,sha,login,diff,body,approval,summary};
+  });
+  return json({account:await digest(u.account),saved:saved.results.map(r=>JSON.parse(r.data)),fixes:await enrichQueue(env,u,rows)});
  }
  if(req.method==='GET'&&/^\/api\/fix\/[\w-]{43}$/.test(path)&&u.github){
   const row=await stmt(env,'SELECT * FROM ph_fix WHERE id=? AND account=? AND stage!=\'discarded\'',path.split('/').pop(),u.account).first();
   check(row,'Proposal unavailable.',404);
-  return json({...JSON.parse(row.data),id:row.id,stage:row.stage,created:row.created,result:row.result});
+  const fix={...JSON.parse(row.data),id:row.id,stage:row.stage,created:row.created,result:row.result};
+  await enrichQueue(env,u,[fix]);
+  if(fix.stage==='submitted')fix.cleanup=await cleanupReview(env,u,fix);
+  return json(fix);
  }
  check(req.method==='POST','Unsupported method.',405);
  sameOrigin(req,env);
@@ -573,12 +668,16 @@ async function generate(env,u,x){
  check(x.confirm===true,'Confirm the issue and project rules first.',403);
  if(mode==='ai')check(u.ai,'Connect OpenRouter and confirm AI use first.',403);
  await quota(env,u,'generate',12);
- return json(await prepareProposal(env,u,x,mode,false));
+ const fix=await prepareProposal(env,u,x,mode,false);
+ await enrichQueue(env,u,[fix]);
+ return json(fix);
 }
-async function prepareProposal(env,u,x,mode,auto){
+async function prepareProposal(env,u,x,mode,auto,reader=null){
  const k=ticket(x);
- const token=await open(env,'github:'+u.sid,u.credential);
- const {files,repo,issue,base,sha,text}=await context({...x,mode,auto},token);
+ const token=reader?.token||await open(env,'github:'+u.sid,u.credential);
+ const checked=auto&&x.writeOnly?await inspectIssue(x,token):null;
+ if(checked)check(checked.repo.permissions?.push===true&&(reader.delegated||reader.installed.includes(checked.repo.full_name)),'Direct access changed.',409);
+ const {files,repo,issue,base,sha,text}=await context({...x,mode,auto},token,checked);
  if(auto){
   // Do not draft unsolicited contributions without an invitation (unless it is the user's own repo).
   check(repo.owner?.id&&('gh:'+repo.owner.id===u.account||issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name))), 'No clear invitation to contribute.',422);
@@ -617,22 +716,50 @@ async function autoScan(env,u,x){
  const slot=Math.floor(now()/600);
  try{await quota(env,u,'auto-scan:'+slot,1)}catch(e){if(e instanceof Problem&&e.status===429)return json({status:'cooldown',checked:0,created:0});throw e;}
  await quota(env,u,'auto-scan',6);
- const token=await open(env,'github:'+u.sid,u.credential);
+ const only=x.writeOnly===true;
+ const reader=await routeReader(env,u);
+ const {token}=reader;
  const filters='is:issue is:open is:public no:assignee -linked:pr';
  // Rotate searches across documentation, content, localization, UI, tests and code.
  const terms=x.mode==='basic'?['typo in:title','README.md typo','documentation in:title','spelling in:title','replace in:title','docs typo']:
   ['bug in:title','documentation in:title','accessibility in:title','translation in:title','test in:title','UI in:title','enhancement in:title','typo in:title'];
  const term=terms[slot%terms.length];
  const query=async q=>(await git('/search/issues?'+new URLSearchParams({q,sort:'updated',order:'desc',per_page:'25'}),token,{limit:2000000})).items||[];
- let owned=[];
+ // Search verified writable sources first. Limit work per scan, rotate
+ // the starting repository, then try the upstream of a fork we can reuse.
+ const direct=[],reuse=[];
  try{
-  const access=await installationAccess(env,u,token);
-  if(access.repos.length)owned=await query(filters+' repo:'+access.repos[slot%access.repos.length]);
- }catch(e){if(e instanceof Problem&&e.status===401)throw e;}
- const invitation=slot%2?'help wanted':'good first issue';
+  if(reader.delegated){
+   const list=await git('/user/repos?visibility=public&sort=pushed&per_page=50',token,{limit:2300000});
+   const writable=list.filter(r=>activeRepo(r)&&r.permissions?.push===true);
+   direct.push(...writable.filter(r=>r.has_issues!==false).map(r=>r.full_name));
+   const forks=writable.filter(r=>r.owner?.id===reader.viewer.id&&r.fork);
+   if(!only&&forks.length){
+    const fork=await git('/repos/'+forks[slot%forks.length].full_name,token);
+    if(activeRepo(fork.parent)&&fork.parent.full_name.split('/')[1]===fork.full_name.split('/')[1]){
+     verifyFork(fork,reader.viewer,fork.parent,fork.full_name);
+     reuse.push(fork.parent.full_name);
+    }
+   }
+  }else direct.push(...reader.installed);
+ }catch(e){
+  if(e.status===401||only&&!direct.length)throw e;
+ }
+ const rotate=direct.length?slot%direct.length:0;
+ const priority=[...direct.slice(rotate),...direct.slice(0,rotate)].slice(0,only?4:2);
+ const sources=[...priority,...reuse].map(name=>async()=>{
+  try{
+   const list=await query(filters+' repo:'+name);
+   return list.filter(i=>i.repository_url?.toLowerCase()==='https://api.github.com/repos/'+name.toLowerCase());
+  }catch(e){if(e.status===401)throw e;return []}
+ });
+ if(!only){
+  const invitation=slot%2?'help wanted':'good first issue';
+  sources.push(()=>query(filters+' label:"'+invitation+'" '+term),
+   ()=>query(filters+' label:"'+(invitation==='help wanted'?'good first issue':'help wanted')+'" '+(x.mode==='basic'?'typo in:title':terms[(slot+1)%terms.length])));
+ }
  let checked=0,aiAttempted=false;
- // Prefer repositories already accessible for PRs. Avoid losing local results if public search is rate-limited.
- for(const source of [()=>owned,()=>query(filters+' label:"'+invitation+'" '+term),()=>query(filters+' label:"'+(invitation==='help wanted'?'good first issue':'help wanted')+'" '+(x.mode==='basic'?'typo in:title':terms[(slot+1)%terms.length]))]){
+ for(const source of sources){
   if(checked>=3||aiAttempted)break;
   for(const issue of await source()){
   if(checked>=3||aiAttempted)break;
@@ -655,7 +782,7 @@ async function autoScan(env,u,x){
   checked++;
   try{
    if(mode==='ai'){aiAttempted=true;await quota(env,u,'auto-ai',6)}
-   const p=await prepareProposal(env,u,task,mode,true);
+   const p=await prepareProposal(env,u,{...task,writeOnly:only},mode,true,reader);
    return json({status:'ready',checked,created:1,id:p.id});
   }catch(e){
    if(!(e instanceof Problem)||e.status===401||e.status===429||e.status>=500)throw e;
@@ -677,6 +804,7 @@ async function ensureFork(root,dest,viewer,repo,target,sha,token,existing){
  // Create exactly once. A 202 does not mean Git objects are ready yet.
  let id=existing?.id;
  if(!existing){
+  check(!await git(dest,token,{allowMissing:true}),'A repository appeared at the destination. Refresh and review again.',409);
   const fork=await git(root+'/forks',token,{method:'POST',body:{name:repo.name,default_branch_only:true}});
   check(fork.private===false&&fork.fork===true&&fork.owner?.id===viewer.id&&fork.full_name===target&&
     Number.isSafeInteger(fork.id),'GitHub did not confirm the expected public fork.',409);
@@ -722,11 +850,20 @@ async function submit(env,u,x){
  const {files}=await context({repo:p.repo,number:p.number,path:p.path,mode:p.mode,submission:true},token,checked);
  const file=files.find(f=>f.path===p.path);
  check(file&&file.sha===p.blob,'File changed. Generate a fresh fix.',409);
- const target=repo.owner.id===viewer.id?repo.full_name:u.login+'/'+repo.name;
+ const direct=repo.permissions?.push===true;
+ check(direct||repo.permissions?.push===false&&repo.owner.id!==viewer.id,'Cannot verify repository access. Refresh and review again.',409);
+ const target=direct?repo.full_name:u.login+'/'+repo.name;
  check(target===x.target&&validRepo(target),'Confirm the destination in the proposal.',409);
  const dest='/repos/'+target;
  const cross=target!==repo.full_name;
  const head=cross?await git(dest,token,{allowMissing:true}):repo;
+ const kind=direct?'direct':head?'reuse':'new';
+ // An existing-fork approval can never create a missing fork. A new fork
+ // needs its own explicit button, even if an older client sends a request.
+ const localLegacy=!x.route&&direct&&repo.owner.id===viewer.id;
+ check(localLegacy||x.route===kind&&x.destinationId===(head?.id??null),
+  'Repository access or fork changed. Refresh and review the new destination.',409);
+ if(kind==='new')check(x.createFork===true,'Approve creation of this public fork first.',403);
  if(cross&&head)verifyFork(head,viewer,repo,target);
  if(cross&&!head)check(delegated&&repo.allow_forking!==false,'Enable one-click PRs for public forks, or check whether this project allows forks.',403);
  if(!cross)check(head.permissions?.push===true,'GitHub did not grant write access to this repository.',403);
@@ -746,6 +883,10 @@ async function submit(env,u,x){
  try{
    let destId=head?.id;
    if(cross&&delegated)destId=await ensureFork(root,dest,viewer,repo,target,sha,token,head);
+   if(!cross){
+    const current=await git(dest,token);
+    check(activeRepo(current)&&current.id===repo.id&&current.full_name===target&&current.permissions?.push===true,'Direct write access changed. Refresh and review again.',409);
+   }
    if(cross){
     const fresh=await inspectIssue(p,token);
     check(fresh.repo.id===p.repoId&&fresh.base===base&&fresh.sha===sha&&fresh.issue.updated_at===p.issueUpdated,
@@ -759,6 +900,7 @@ async function submit(env,u,x){
    check(validSha(next.sha),'Could not create commit.');
    const live=await inspectIssue(p,token);
    check(live.repo.id===p.repoId&&live.base===base&&live.sha===sha&&live.issue.updated_at===p.issueUpdated,'Issue or base revision changed.');
+   if(!cross)check(live.repo.permissions?.push===true,'Direct write access changed. No branch was published.',409);
    if(cross){
     const current=await git(dest,token);
     check(current.id===destId,'Fork identity changed.',409);
@@ -770,7 +912,9 @@ async function submit(env,u,x){
    const pr=await git(root+'/pulls',token,{method:'POST',body:{title:p.title,body:p.body,head:dest===root?p.branch:u.login+':'+p.branch,base,maintainer_can_modify:false}});
    check(Number.isSafeInteger(pr.number)&&pr.number>0,'Check pull request status on GitHub.');
    const link='https://github.com/'+p.repo+'/pull/'+pr.number;
-   await stmt(env,"UPDATE ph_fix SET stage='submitted',result=? WHERE id=? AND account=?",link,x.id,u.account).run();
+   const receipt={...p,destination:target,routeKind:kind,prNumber:pr.number,submittedSha:next.sha,
+    createdForkId:kind==='new'?destId:null};
+   await stmt(env,"UPDATE ph_fix SET stage='submitted',result=?,data=? WHERE id=? AND account=?",link,JSON.stringify(receipt),x.id,u.account).run();
    return json({url:link});
  }catch(e){
    // The only possible external effect at this stage is a fork. A fresh, explicit

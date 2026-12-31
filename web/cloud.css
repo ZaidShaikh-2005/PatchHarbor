@@ -41,3 +41,25 @@
 .queued-fix summary{cursor:pointer;color:var(--accent)}
 .queued-fix .cloud-actions{margin:0}.queued-fix button{min-height:44px}
 .queued-fix .line{flex-wrap:wrap}
+
+/* Keep the destination and consequence visible in both review surfaces. */
+.direct-scan{display:flex;align-items:flex-start;gap:12px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--card);cursor:pointer}
+.direct-scan input{width:20px;height:20px;accent-color:var(--accent);flex:none;margin:1px 0 0}
+.direct-scan small,.path-filters span{display:block;font-size:.95rem;line-height:1.4;color:var(--muted);margin-top:4px}
+.path-direct{--path:var(--green)}.path-reuse{--path:var(--accent)}.path-new{--path:light-dark(#955105,#ffca7a)}.path-unknown{--path:var(--red)}
+.path-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr));gap:10px}
+.path-filters button{display:block;text-align:left;white-space:normal;height:auto;padding:12px 14px;min-width:0;line-height:1.4;opacity:1}
+.path-filters strong,.path-meta,.path-summary{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.path-filters strong{font-size:1rem}
+.path-filters b{font-size:1.2rem;color:var(--path)}
+.path-filters button[aria-pressed=true]{border-color:var(--path);background:color-mix(in srgb,var(--path) 9%,var(--card));box-shadow:inset 0 -3px var(--path)}
+.path-filters button:disabled{opacity:1;color:var(--muted);cursor:default}
+.path-summary button{font-size:.94rem;min-height:38px;padding:7px 12px}
+.path-summary button[aria-pressed=true]{color:var(--accent)}
+.path-group{min-width:0}
+.path-group>h3{color:var(--path);font-size:1.12rem;padding:8px 0 10px}
+.path-meta{padding:9px 12px;border-left:3px solid var(--path);background:color-mix(in srgb,var(--path) 7%,var(--card));border-radius:5px;font-size:1rem}
+.path-meta b{color:var(--path)}
+.path-meta span{color:var(--muted);font-variant-numeric:tabular-nums}
+.path-new .cloud-actions button.primary,#content button[data-route="new"]{background:#ffca7a;color:#2b1a06;border-color:#ffca7a;white-space:normal;height:auto}
+@media(max-width:520px){.path-filters{grid-template-columns:1fr}.path-filters button{padding:10px 12px}.path-filters span{margin-top:0}.queued-fix .cloud-actions button{width:100%}}

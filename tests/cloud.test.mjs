@@ -344,11 +344,14 @@ test('public OAuth is optional, owner-configured once, encrypted, and bound to t
  }finally{globalThis.fetch=original}
 });
 
-test('one explicit approval creates a public fork at most once, reuses it and only writes the reviewed patch',async()=>{
+test('one explicit approval creates a public fork at most once, reuses it and only writes the reviewed patch',async t=>{
  const original=globalThis.fetch,mutations=[];
  const dest='/repos/bob/demo',target='bob/demo';
  const fork={id:70,fork:true,owner:{id:91,login:'bob'},private:false,full_name:target,parent:{id:repo.id},permissions:{push:true}};
- let head,ready=false,denied=false,policyBlocked=false,readiness=0,renewals=0;
+ let head,ready=false,denied=false,policyBlocked=false,readiness=0,renewals=0,push=false,merged=false,extraBranch=false;
+ const upstream=()=>({...repo,size:2048,permissions:push===null?{}:{push}});
+ let postedBranch;
+ const mockDirect=[];
  repo.name='demo';
  globalThis.fetch=async(input,opts)=>{
   const url=new URL(input),path=url.pathname;
@@ -361,6 +364,10 @@ test('one explicit approval creates a public fork at most once, reuses it and on
   }
   if(opts.headers.Authorization!=='Bearer example-rotated')return original(input,opts);
   if(path==='/user')return Response.json(fork.owner);
+  if(path===base)return Response.json(upstream());
+  if(path==='/user/repos')return Response.json([upstream(),{...upstream(),private:true,full_name:'alice/hidden'},{...upstream(),full_name:'alice/read',permissions:{push:false}}]);
+  if(path===base+'/pulls/36')return Response.json({merged,merged_at:merged?'2026-12-31':null,head:{repo:fork,ref:postedBranch,sha:b},base:{repo}});
+  if(path===dest+'/branches')return Response.json([{name:'main',commit:{sha:a}},{name:postedBranch,commit:{sha:b}},...(extraBranch?[{name:'work',commit:{sha:a}}]:[])]);
   if(path===dest)return head?Response.json(head):new Response(null,{status:404});
   if(path===dest+'/git/commits/'+a){
    readiness++;
@@ -372,13 +379,15 @@ test('one explicit approval creates a public fork at most once, reuses it and on
    return Response.json({type:'file',encoding:'base64',size:body.length,content:btoa(body),sha:b});
   }
   if(opts.method==='POST'){
-   const body=JSON.parse(opts.body);mutations.push({path,body});
+   const body=JSON.parse(opts.body);
+   if(push){mockDirect.push({path,body});return original(input,opts)}
+   mutations.push({path,body});
    if(path===base+'/forks'){
     if(denied)return new Response(null,{status:403});
     head=fork;return Response.json(fork,{status:202});
    }
    if(path===dest+'/git/trees'||path===dest+'/git/commits')return Response.json({sha:b});
-   if(path===dest+'/git/refs')return Response.json({object:{sha:b}});
+   if(path===dest+'/git/refs'){postedBranch=body.ref.slice(11);return Response.json({object:{sha:b}})}
    if(path===base+'/pulls')return Response.json({number:36});
    throw Error('Unapproved write');
   }
@@ -390,20 +399,33 @@ test('one explicit approval creates a public fork at most once, reuses it and on
    const r=await visit('bob','/api/generate',{...input,number,mode:'basic',account:bob.account});
    assert.equal(r.status,200);
    const f=await r.json();
-   return {id:f.id,account:bob.account,approval:f.approval,target,confirm:true,publicGrant:true};
+   assert.equal(f.route.sizeKB,2048);
+   return {id:f.id,account:bob.account,approval:f.approval,target:f.route.target,confirm:true,publicGrant:true,
+    route:f.route.kind,destinationId:f.route.destinationId,createFork:f.route.kind==='new'};
   };
   const submit=async x=>{
    d.exec("DELETE FROM ph_limit WHERE action='submit'");
    return visit('bob','/api/submit',x);
   };
-  let request=await prepare(30);
+  const request=await prepare(30);
+  assert.equal(request.route,'new');
+  assert.equal((await submit({...request,createFork:false})).status,403);
+  assert.equal((await submit({...request,route:undefined})).status,409);
+  const readRoute=async()=> (await get('bob','/api/dashboard')).fixes.find(i=>i.id===request.id).route;
+  assert.equal((await readRoute()).kind,'new');
+  push=null;assert.equal((await readRoute()).kind,'unknown');
+  push=true;assert.equal((await readRoute()).kind,'direct');
+  assert.equal((await submit(request)).status,409);
+  push=false;assert.equal(mutations.length,0);
+  assert.equal(mockDirect.length,0);
   assert.equal((await submit({...request,confirm:false})).status,403);
-  assert.equal(renewals,0);
+  assert.equal(renewals,1); // May renew for the read-only permission lookup.
   assert.equal((await submit({...request,target:'mallory/demo'})).status,409);
   assert.equal(renewals,1);
   assert.doesNotMatch(d.prepare("SELECT credential FROM ph_publisher WHERE account='gh:91'").get().credential,/example-rotated|example-next/);
   policyBlocked=true;assert.equal((await submit(request)).status,422);policyBlocked=false;
   for(head of [{...fork,private:true},{...fork,parent:{id:1}},{...fork,owner},{...fork,permissions:{push:false}}]){
+   assert.equal((await readRoute()).reason,'conflict');
    assert([403,409].includes((await submit(request)).status));
   }
   assert.equal(mutations.length,0);head=null;
@@ -416,6 +438,10 @@ test('one explicit approval creates a public fork at most once, reuses it and on
   assert.equal(mutations[4].body.base,'main');
   assert.equal((await submit(request)).status,409);
   const second=await prepare(31);
+  assert.equal(second.route,'reuse');assert.equal(second.destinationId,70);
+  head=null;assert.equal((await submit(second)).status,409);
+  head={...fork,id:71};assert.equal((await submit(second)).status,409);
+  assert.equal(mutations.length,5);head=fork;
   assert.equal((await submit(second)).status,200);assert.equal(mutations.length,9);
   assert.equal(mutations.filter(m=>m.path===base+'/forks').length,1);
   head=null;denied=true;
@@ -423,6 +449,40 @@ test('one explicit approval creates a public fork at most once, reuses it and on
   assert.equal((await submit(third)).status,409);
   assert.equal(mutations.length,10);
   assert.equal((await get('bob','/api/fix/'+third.id)).stage,'review');
+  push=true;const direct=await prepare(33);
+  assert.equal(direct.target,repo.full_name);assert.equal(direct.route,'direct');
+  push=false;assert.equal((await submit(direct)).status,409);
+  assert.equal(mockDirect.length,0);assert.equal(mutations.length,10);
+  push=true;assert.equal((await submit(direct)).status,200);
+  assert.deepEqual(mockDirect.map(m=>m.path),[base+'/git/trees',base+'/git/commits',base+'/git/refs',base+'/pulls']);
+  assert.match(mockDirect.at(-1).body.head,/^patchharbor\//);
+  assert.equal(mutations.length,10);
+  await t.test('write-only mode limits search to verified public sources and never falls back',async()=>{
+   const scan=async()=>{
+    searchCalls=[];d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+    return (await visit('bob','/api/autoscan',{account:bob.account,mode:'basic',writeOnly:true})).json();
+   };
+   issue.number=43;
+   push=false;assert.equal((await scan()).status,'no-match');assert.equal(searchCalls.length,0);
+   push=true;const result=await scan();assert.equal(result.status,'ready');assert.equal(searchCalls.length,1);
+   assert.match(searchCalls[0],/repo:alice\/demo$/);
+   const fix=await get('bob','/api/fix/'+result.id);assert.equal(fix.route.kind,'direct');
+   assert.equal(mutations.length,10);
+  });
+  await t.test('cleanup is a read-only review link after a verified merge, and excludes reused forks or extra work',async()=>{
+   push=false;head={...fork,permissions:{admin:true,push:true},open_issues_count:0};
+   postedBranch=mutations[3].body.ref.slice(11);
+   const review=async(id=request.id)=>(await get('bob','/api/fix/'+id)).cleanup;
+   assert.equal(await review(),null);
+   merged=true;assert.equal(await review(),null);
+   d.prepare("UPDATE ph_fix SET stage='discarded' WHERE account='gh:91' AND stage='review' AND id!=?").run(third.id);
+   assert.equal(await review(),null);
+   d.prepare("UPDATE ph_fix SET stage='discarded' WHERE id=?").run(third.id);
+   assert.equal(await review(),target);assert.equal(await review(second.id),null);
+   extraBranch=true;assert.equal(await review(),null);
+   assert.equal(mutations.length,10);
+   d.prepare("UPDATE ph_fix SET stage='review' WHERE id=?").run(third.id);
+  });
   assert.equal((await visit('bob','/api/unlink-public',{account:bob.account})).status,200);
   assert.equal((await submit(third)).status,403);assert.equal(mutations.length,10);
   assert.equal(renewals,1);

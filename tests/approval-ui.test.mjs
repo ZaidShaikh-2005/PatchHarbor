@@ -4,7 +4,7 @@ import {strict as assert} from 'node:assert';
 import {runInNewContext} from 'node:vm';
 const source=readFileSync(new URL('../web/cloud.js',import.meta.url),'utf8');
 const fix={id:'x'.repeat(43),repo:'alice/demo',ticket:'alice/demo#7',number:7,title:'Fix typo',summary:'Typo',mode:'basic',
- diff:'-bad\n+good',approval:'proof',login:'bob',stage:'review',created:Date.now()/1000,base:'main',branch:'patchharbor/demo',body:'Fix',sha:'abcd1234'};
+ diff:'-bad\n+good',approval:'proof',login:'bob',stage:'review',created:Date.now()/1000,base:'main',branch:'patchharbor/demo',body:'Fix',sha:'abcd1234',route:{kind:'reuse',delegated:true,target:'bob/demo',destinationId:70,sizeKB:2048}};
 function dashboard(f,publicPR){
  const clicks=[],requests=[];
  const ui={location:{hostname:'test.vercel.app'},document:{contains:()=>true,addEventListener:(key,fn)=>{if(key==='click')clicks.push(fn)}},
@@ -14,7 +14,7 @@ function dashboard(f,publicPR){
  const html=runInNewContext(source+`
   account={login:'bob',github:true,account:'sample',publicPR};fixes=[fix];repoAccess={repos:[]};
   cloud=send;reloadBoard=async()=>{};queuePanel()`,ui);
- const button={dataset:{cloud:'approve',id:f.id},closest:()=>true};
+ const button={dataset:{cloud:'approve',id:f.id,route:f.route?.kind,dest:f.route?.target,repoId:String(f.route?.destinationId??'')},closest:()=>true};
  return {html,requests,approve:()=>clicks[0]({target:{closest:()=>button}})};
 }
 for(const auto of [true,false])test('inline approval for '+(auto?'autopilot':'manual')+' sends exactly one reviewed request',async()=>{
@@ -24,14 +24,50 @@ for(const auto of [true,false])test('inline approval for '+(auto?'autopilot':'ma
  assert.doesNotMatch(result.html,/checkbox|Create your fork first|Check again/);
  assert.equal(result.requests.length,0);
  await Promise.all([result.approve(),result.approve()]);
- assert.deepEqual(JSON.parse(JSON.stringify(result.requests)),[{path:'submit',body:{id:fix.id,approval:'proof',confirm:true,publicGrant:true,target:'bob/demo'}}]);
+ assert.deepEqual(JSON.parse(JSON.stringify(result.requests)),[{path:'submit',body:{id:fix.id,approval:'proof',confirm:true,publicGrant:true,target:'bob/demo',route:'reuse',destinationId:70,createFork:false}}]);
 });
 test('missing grant and expired approvals never show an inline submit action',async()=>{
- const connect=dashboard(fix,'available');
+ const connect=dashboard({...fix,route:{kind:'unknown',reason:'connect'}},'available');
  assert.match(connect.html,/Enable one-click PRs/);assert.match(connect.html,/state=public-pr/);
  assert.doesNotMatch(connect.html,/data-cloud="approve"/);
  const expired=dashboard({...fix,created:0},'connected');
  assert.doesNotMatch(expired.html,/data-cloud="approve"/);
  await expired.approve();
  assert.equal(expired.requests.length,0);
+});
+test('direct write needs no fork, and only the new fork action requests creation',async()=>{
+ for(const kind of ['direct','new','unknown']){
+  const target=kind==='direct'?'alice/demo':'bob/demo';
+  const result=dashboard({...fix,route:{kind,target,delegated:true,destinationId:kind==='direct'?44:null,sizeKB:2048}},'connected');
+  assert.match(result.html,/2 MiB/);
+  if(kind==='unknown')assert.doesNotMatch(result.html,/data-cloud="approve"/);
+  if(kind==='direct')assert.match(result.html,/Create a branch directly in <b>alice\/demo/);
+  if(kind==='new')assert.match(result.html,/Approve new fork & submit PR/);
+  await result.approve();
+  if(kind==='unknown'){assert.equal(result.requests.length,0);continue}
+  assert.equal(result.requests[0].body.target,target);
+  assert.equal(result.requests[0].body.createFork,kind==='new');
+ }
+});
+test('queue groups by write access, then reusable fork, then new fork and unknown. Filtering hides unrelated approvals',()=>{
+ const rows=['new','unknown','reuse','direct'].map((kind,n)=>({...fix,id:String(n),title:kind+'-card',route:{...fix.route,kind}}));
+ const ui={rows,document:{addEventListener:()=>{}},tr:x=>x,esc:x=>x,external:(u,n)=>n};
+ const [all,direct]=runInNewContext(source+`
+  account={login:'bob',github:true,publicPR:'connected'};fixes=rows;
+  const all=queuePanel();routeFilter='direct';[all,queuePanel()]`,ui);
+ const positions=['direct','reuse','new','unknown'].map(name=>all.indexOf(name+'-card'));
+ assert(positions.every(n=>n>0));assert.deepEqual([...positions].sort((a,b)=>a-b),positions);
+ assert.match(direct,/direct-card/);assert.doesNotMatch(direct,/new-card|reuse-card|unknown-card/);
+});
+test('write-only switch is per account and passed to every scan',async()=>{
+ const values=new Map(),log=[];
+ const ui={document:{addEventListener:()=>{}},tr:x=>x,esc:x=>x,page:'dashboard',$:()=>null,log,
+  localStorage:{getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)}};
+ await runInNewContext(source+`
+  account={login:'bob',github:true,account:'bob'};
+  setPreference('write-only','yes');
+  cloud=async(path,data)=>{log.push(data.writeOnly);return {status:'no-match'}};
+  reloadBoard=async()=>{};
+  (async()=>{await runAutopilot(true);account.account='alice';await runAutopilot(true)})()`,ui);
+ assert.deepEqual(log,[true,false]);
 });

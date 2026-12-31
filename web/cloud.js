@@ -4,7 +4,7 @@ let account=null,configured=false,serverLive=false,fixes=[],loadError='',cloudBu
 async function cloud(path,payload){
  const r=await fetch('/api/'+path,{method:payload?'POST':'GET',cache:'no-store',credentials:'same-origin',
   headers:payload?{'Content-Type':'application/json','X-PatchHarbor':'1'}:{},
-  body:payload?JSON.stringify({...payload,account:account?.account}):undefined,signal:AbortSignal.timeout(['generate','autoscan'].includes(path)?160000:path==='submit'?145000:12000)});
+  body:payload?JSON.stringify({...payload,account:account?.account}):undefined,signal:AbortSignal.timeout(['generate','autoscan'].includes(path)?160000:path==='submit'?145000:path==='dashboard'||path.startsWith('fix/')?45000:12000)});
  const j=await r.json();
  if(!r.ok)throw Error(j.error||'Request failed');
  return j;
@@ -76,6 +76,7 @@ const autoPref=k=>'ph-auto-'+account?.account+'-'+k;
 function preference(k,defaultValue){try{return localStorage.getItem(autoPref(k))??defaultValue}catch{return defaultValue}}
 function setPreference(k,v){try{localStorage.setItem(autoPref(k),v)}catch{}}
 function autoEnabled(){return preference('enabled','yes')==='yes'}
+function writeOnly(){return preference('write-only','no')==='yes'}
 function autoMode(){return account?.ai&&preference('mode','basic')==='ai'?'ai':'basic'}
 function pendingFixes(){return fixes.filter(f=>f.stage==='review'&&Date.now()/1000-f.created<86400)}
 function autoStatusText(){
@@ -96,35 +97,96 @@ function autoPanel(){
  <div class="auto-status" role="status"><i class="${autoBusy?'scanning':''}"></i><span>${esc(autoStatusText())}</span></div>
  <label class="field">${tr('Automatic mode','Auto mode')}<select id="autoMode"><option value="basic" ${autoMode()==='basic'?'selected':''}>Basic Free · ₹0</option><option value="ai" ${autoMode()==='ai'?'selected':''} ${account.ai?'':'disabled'}>Basic + Advanced AI · Free models</option></select></label>
  <p class="small">${account.ai?tr('AI mode sends selected public issue and file context to OpenRouter. Only enable if you agree.','AI mode public issue aur file context OpenRouter ko bhejta hai. Agree ho tab enable karo.'):tr('For code, tests, accessibility and other complex fixes, connect OpenRouter in the sidebar.','Code, tests, accessibility aur complex fixes ke liye sidebar mein OpenRouter connect karo.')}</p>
+ <label class="direct-scan"><input id="directOnly" type="checkbox" ${writeOnly()?'checked':''}>
+ <span><strong>${tr('Scan only repositories with write access','Sirf write access wale repos scan karo')}</strong>
+ <small>${writeOnly()?tr('Only direct branches in future scans. Existing proposals and manual fixes stay available.','Agli scan mein sirf direct branch wale repos. Purane aur manual fixes rahenge.'):tr('Search writable repositories first, then existing forks and other public projects.','Pehle write access, phir existing forks, phir baaki public projects.')}</small></span></label>
  <div class="cloud-actions"><button data-cloud="auto-toggle" class="${active?'':'primary'}">${active?tr('Pause','Pause'):tr('Resume autopilot','Auto start karo')}</button><button data-cloud="auto-now" ${autoBusy||!active?'disabled':''}>${tr('Search now','Abhi dhoondo')}</button></div>
- <p class="small">${tr('Scans every 10 minutes while this dashboard is active, prioritizing your approved repos. Up to five pending proposals. Only your approval can publish a change.','Dashboard active ho toh har 10 minute scan. Pehle approved repos. Max 5 pending fixes. Tumhare approval par hi PR jayega.')} ${autoLast?tr('Last scan: ','Last scan: ')+esc(new Date(autoLast).toLocaleTimeString()):''}</p>`;
+ <p class="small">${tr('Scans every 10 minutes while this dashboard is active. Up to five pending proposals. Only your approval can publish a change.','Dashboard active ho toh har 10 minute scan. Max 5 pending fixes. Tumhare approval par hi PR jayega.')} ${autoLast?tr('Last scan: ','Last scan: ')+esc(new Date(autoLast).toLocaleTimeString()):''}</p>`;
 }
 function diffPreview(diff){
  return '<pre class="change">'+diff.split('\n').map(line=>`<span class="${line.startsWith('+')?'plus':line.startsWith('-')?'minus':''}">${esc(line)}</span>`).join('\n')+'</pre>';
 }
+const routeKeys=['direct','reuse','new','unknown'];
+let routeFilter='all';
+const routeOf=f=>routeKeys.includes(f?.route?.kind)?f.route.kind:'unknown';
+function routeLabel(kind){
+ return ({
+  direct:tr('Write access','Write access'),reuse:tr('Existing fork','Pehle se fork hai'),
+  new:tr('New fork required','Naya fork chahiye'),unknown:tr('Check access','Access check karo')
+ })[kind];
+}
+function routeHint(kind){
+ return ({
+  direct:tr('No fork needed','Fork nahi banega'),reuse:tr('No new fork','Wahi fork use hoga'),
+  new:tr('Creates a public fork','Public fork banega'),unknown:tr('Approval paused','Approval ruka hai')
+ })[kind];
+}
+function sizeLabel(kb){
+ if(!Number.isSafeInteger(kb)||kb<0)return tr('Size unavailable','Size nahi mila');
+ const index=kb>=1048576?2:kb>=1024?1:0;
+ return tr('Repo size','Repo size')+' ≈ '+Number((kb/1024**index).toFixed(1))+' '+['KiB','MiB','GiB'][index];
+}
+function routeNote(f){
+ const r=f.route||{},kind=routeOf(f);
+ if(kind==='unknown'){
+  if(r.reason==='connect'&&account.publicPR==='available')return connectPublic();
+  const reasons={
+   changed:tr('The repository or account changed. Prepare a fresh fix.','Repo ya account badla hai. Naya fix banao.'),
+   conflict:tr('A repository with this name cannot be reused. Nothing will be overwritten.','Is naam ka repo reuse nahi kar sakte. Kuch overwrite nahi hoga.'),
+   disabled:tr('Forks are disabled on this project.','Is project mein forks band hain.'),
+   connect:tr('Check GitHub App access, then refresh.','GitHub App access check karke refresh karo.')
+  };
+  return '<p role="status">'+(reasons[r.reason]||tr('Write access could not be verified. Refresh to retry.','Access verify nahi hua. Refresh karo.'))+'</p>';
+ }
+ const verb=kind==='direct'?tr('Create a branch directly in','Seedha yahan branch banegi'):
+   kind==='reuse'?tr('Reuse your existing fork','Tumhara ye fork use hoga'):
+   tr('Create a new public fork','Naya public fork banega');
+ return '<p>'+verb+' <b>'+esc(r.target)+'</b></p>';
+}
+function approveText(f){
+ return routeOf(f)==='new'?tr('Approve new fork & submit PR','Naya fork approve karke PR bhejo'):
+  tr('Approve & submit PR','Approve karke PR bhejo');
+}
+function canApprove(f){
+ return routeOf(f)!=='unknown'&&!!f.route.target&&f.login===account.login&&
+  f.route.delegated===(account.publicPR==='connected')&&f.stage==='review'&&Date.now()/1000-f.created<86400;
+}
+function approvalButton(f,inline){
+ if(!canApprove(f))return routeOf(f)==='unknown'?'':'<p>'+tr('Refresh to check current access.','Access check karne ke liye refresh karo.')+'</p>';
+ return `<button type="button" class="primary" data-cloud="${inline?'approve':'submit'}" data-id="${esc(f.id)}" data-route="${routeOf(f)}" data-dest="${esc(f.route.target)}" data-repo-id="${f.route.destinationId??''}">${approveText(f)}</button>`;
+}
 function inlineReview(f){
- const target=account.login+'/'+f.repo.split('/')[1];
- const fork=f.repo.toLowerCase()!==target.toLowerCase();
- const delegated=account.publicPR==='connected';
- const ready=f.login===account.login&&(delegated||repoAccess?.repos.some(r=>r.toLowerCase()===target.toLowerCase()));
- const action=ready?`<button type="button" class="primary" data-cloud="approve" data-id="${esc(f.id)}">${tr('Approve & submit PR','Approve karke PR bhejo')}</button>`:
-  account.publicPR==='available'?connectPublic():`<p class="small">${repoAccess?tr('GitHub access is required for this destination.','Is repo ke liye GitHub ki permission chahiye.'):tr('Checking GitHub access…','GitHub access check ho raha hai…')}</p>`;
- return `<article class="queued-fix">
+ const kind=routeOf(f);
+ return `<article class="queued-fix path-${kind}">
   <div class="line"><strong>${external('https://github.com/'+f.repo+'/issues/'+f.ticket.split('#')[1],f.ticket)}</strong><span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'} · ${f.auto?'Auto':'Manual'}</span></div>
+  <div class="path-meta"><b>${routeLabel(kind)}</b><span>${sizeLabel(f.route?.sizeKB)}</span></div>
   <h3>${esc(f.title)}</h3><p>${esc(f.summary)}</p>
   ${diffPreview(f.diff)}
-  <details><summary>${tr('PR description and branch','PR ka text aur branch')}</summary><p>${esc(target)} · ${esc(f.branch)}</p><pre>${esc(f.body)}</pre></details>
-  <p>${fork&&delegated?tr('Approval creates or reuses your public fork','Approve karne par ye public fork banega ya reuse hoga')+' <b>'+esc(target)+'</b>. ':''}${tr('A new branch and commit will open a public PR targeting','Nayi branch aur commit se public PR jayega')} <b>${esc(f.repo)} · ${esc(f.base)}</b> (${esc(f.sha.slice(0,8))}).</p>
-  <p class="small">${tr('Project restrictions are rechecked. Tests have not run. Workflows may run. No auto-merge.','Project restrictions dobara check hongi. Tests nahi chale hain. Workflows chal sakte hain. Auto-merge band hai.')}</p>
-  <div class="cloud-actions">${action}<button type="button" data-cloud="open" data-id="${esc(f.id)}">${tr('Full review','Puri details')}</button></div>
+  ${routeNote(f)}
+  <details><summary>${tr('PR description and branch','PR ka text aur branch')}</summary><p>${esc(f.branch)}</p><pre>${esc(f.body)}</pre></details>
+  <p>${tr('Public PR targeting','Public PR yahan jayega')} <b>${esc(f.repo)} · ${esc(f.base)}</b> (${esc(f.sha.slice(0,8))}).</p>
+  <p class="small">${tr('Project rules are checked again. Tests have not run. Workflows may run. No auto-merge.','Project rules dobara check honge. Tests nahi chale hain. Workflows chal sakte hain. Auto-merge band hai.')}</p>
+  <div class="cloud-actions">${approvalButton(f,true)}<button type="button" data-cloud="open" data-id="${esc(f.id)}">${tr('Full review','Puri details')}</button></div>
  </article>`;
+}
+function routeGroups(pending,cards){
+ const groups=routeKeys.map(kind=>({kind,rows:pending.filter(f=>routeOf(f)===kind)}))
+   .filter(g=>g.kind!=='unknown'||g.rows.length);
+ if(!groups.some(g=>g.kind===routeFilter&&g.rows.length))routeFilter='all';
+ const filters=groups.map(({kind,rows})=>`<button type="button" class="path-${kind}" data-cloud="route-filter" data-filter="${kind}" aria-pressed="${routeFilter===kind}" ${!rows.length?'disabled':''}>
+   <strong>${routeLabel(kind)} <b>${rows.length}</b></strong><span>${routeHint(kind)}</span></button>`).join('');
+ const sections=groups.filter(g=>g.rows.length&&(routeFilter==='all'||g.kind===routeFilter))
+  .map(({kind,rows})=>`<section class="path-group path-${kind}"><h3>${routeLabel(kind)} · ${rows.length}</h3>${cards(rows)}</section>`).join('');
+ return `<div class="path-filters" role="group" aria-label="${tr('Filter by access','Access se filter karo')}">${filters}</div>
+ <div class="line path-summary"><span class="small">${tr('Size is an estimate for the source repository.','Size original repo ka estimate hai.')}</span><button type="button" data-cloud="route-filter" data-filter="all" aria-pressed="${routeFilter==='all'}">${tr('Show all','Sab dikhao')} · ${pending.length}</button></div>${sections}`;
 }
 function queuePanel(){
  const pending=pendingFixes(),others=fixes.filter(f=>!pending.includes(f));
  const cards=rows=>rows.map(f=>pending.includes(f)&&f.diff&&f.approval?inlineReview(f):`<div class="cloud-job"><div><p>${esc(f.ticket)} · ${stamp(f.created*1000)}</p><h3>${esc(f.title)}</h3><span class="chip easy">${pending.includes(f)?tr('Approval pending','Approval pending'):esc(f.stage==='review'?'expired':f.stage)}</span> <span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'}</span> <span class="chip">${f.auto?'Auto':'Manual'}</span></div>
  <button class="${pending.includes(f)?'primary':''}" data-cloud="open" data-id="${esc(f.id)}">${pending.includes(f)?tr('Review fix','Fix dekho'):'Details'}</button></div>`).join('');
  return `<div class="line"><h2>${tr('Approval queue','Approval queue')} · ${pending.length}</h2><button data-cloud="reload">Refresh</button></div>
- ${pending.length?cards(pending):`<p>${tr('No fixes waiting. Autopilot will add reliable proposals here, or prepare one manually below.','Abhi approval pending nahi hai. Auto agent yahan fixes add karega, ya neeche manual fix banao.')}</p>`}
+ ${account.github?routeGroups(pending,cards):''}
+ ${pending.length?'':`<p>${tr('No fixes waiting. Autopilot will add reliable proposals here, or prepare one manually below.','Abhi approval pending nahi hai. Auto agent yahan fixes add karega, ya neeche manual fix banao.')}</p>`}
  ${others.length?`<details class="history"><summary>${tr('Previous fixes and pull requests','Purane fixes aur PRs')} · ${others.length}</summary>${cards(others)}</details>`:''}`;
 }
 function refreshAutoUI(){
@@ -139,7 +201,7 @@ async function runAutopilot(force=false){
  autoBusy=true;autoError='';autoState='scanning';autoLast=Date.now();refreshAutoUI();
  const key=account.account,mode=autoMode();
  try{
-  const r=await cloud('autoscan',{mode,aiConsent:mode==='ai'});
+  const r=await cloud('autoscan',{mode,aiConsent:mode==='ai',writeOnly:writeOnly()});
   if(account?.account!==key)return;
   autoState=r.status;
   await reloadBoard();
@@ -221,31 +283,9 @@ function solveDialog(i){
   <div class="cloud-actions"><button class="primary" data-cloud="generate" disabled>${tr('Generate fix','Fix banao')}</button></div>
   <p class="small">${tr('No code is run or posted during generation.','Is step mein code run ya post nahi hoga.')}</p>`);
 }
-async function verifyTarget(p){
- const box=$('#targetStatus'),button=$('[data-cloud=submit]');
- if(!box||!button||p!==proposal)return;
- const target=account.login+'/'+p.repo.split('/')[1];
- const fork=p.repo.toLowerCase()!==target.toLowerCase();
- button.disabled=true;
- box.textContent=tr('Checking access…','Access check ho raha hai…');
- const delegated=account.publicPR==='connected';
- if(!delegated)await checkRepoAccess(true);
- if(box!==$('#targetStatus')||p!==proposal)return;
- if(delegated||repoAccess?.repos.some(r=>r.toLowerCase()===target.toLowerCase())){
-  box.textContent=fork&&delegated?
-   tr('After approval, PatchHarbor will create or reuse your public fork, commit to a new branch and open the PR.','Approve karne par PatchHarbor tumhara public fork banayega ya purana use karega, phir nayi branch par commit karke PR bhejega.'):
-   tr('After approval, PatchHarbor will commit to a new branch and open the PR.','Approve karne par PatchHarbor nayi branch par commit karke PR bhejega.');
-  button.disabled=false;return;
- }
- box.innerHTML=account.publicPR==='available'?connectPublic():
-  '<p>'+tr('This repository is outside your GitHub App access.','Ye repo tumhare GitHub App access mein nahi hai.')+'</p>'+
-  (fork?external('https://github.com/'+p.repo+'/fork',tr('Create a fork manually','Khud fork banao'),'btn')+' ':'')+
-  external(repoAccess?.manage||account.install,tr('Manage GitHub access','GitHub permission dekho'),'btn');
- button.hidden=true;
-}
 function previewProposal(p){
  proposal=p;
- const target=account.login+'/'+p.repo.split('/')[1];
+ const target=p.route?.target||p.destination;
  const expired=Date.now()/1000-p.created>=86400;
  const ready=p.stage==='review'&&!expired;
  const body=`<div class="meta">${external(url(p),key(p))} · ${esc(p.stage)} · ${p.mode==='basic'?'Basic Free':'Advanced AI'}</div>
@@ -253,20 +293,27 @@ function previewProposal(p){
  <h3>${esc(p.path)}</h3>${diffPreview(p.diff)}
  <details><summary>${tr('Full proposed file','Puri file')}</summary><pre>${esc(p.content)}</pre></details>
  <h3>${tr('Public pull request','Public pull request')}</h3>
- <p>${tr('New branch in','Nayi branch')} <b>${esc(target)}</b> · ${esc(p.branch)}</p>
+ ${ready?`<div class="path-meta path-${routeOf(p)}"><b>${routeLabel(routeOf(p))}</b><span>${sizeLabel(p.route?.sizeKB)}</span></div>${routeNote(p)}`:''}
+ <p>${target?'<b>'+esc(target)+'</b> · ':''}${esc(p.branch)}</p>
  <p>${tr('Target','Target')} <b>${esc(p.repo)}</b> · ${esc(p.base)} @ ${esc(p.sha.slice(0,10))}</p>
  <pre>${esc(p.title)}\n\n${esc(p.body)}</pre>
  ${expired&&p.stage==='review'?'<p>This proposal expired. Generate a fresh one.</p>':''}
  ${p.result?external(p.result,p.stage==='submitted'?'View pull request':'Inspect on GitHub','btn primary'):''}
  ${ready?`<p class="small">${tr('We recheck the issue, base revision and known contribution restrictions. Tests have not run. This public PR uses your GitHub account. Workflows may run. No auto-merge.','Issue, base aur project ki known restrictions dobara check hongi. Tests nahi chale hain. Public PR tumhare GitHub account se jayega. Workflows chal sakte hain. Auto-merge band hai.')}</p>
- <div id="targetStatus" aria-live="polite"></div>`:''}
+`:''}
+ ${p.cleanup?`<details class="cleanup"><summary>${tr('Merged PR · Review fork cleanup','PR merge ho gaya · Fork cleanup dekho')}</summary>
+ <p>${tr('PatchHarbor created this fork. Review all branches, tags and pending work before deciding on GitHub. Nothing is deleted automatically.','Ye fork PatchHarbor ne banaya tha. GitHub par branches, tags aur pending kaam check karo. Kuch bhi automatically delete nahi hoga.')}</p>
+ ${external('https://github.com/'+p.cleanup+'/settings',p.cleanup+' · GitHub settings','btn')}</details>`:''}
  <div class="cloud-actions review-actions">
- ${ready?`<button class="primary" data-cloud="submit" disabled>${tr('Approve & submit PR','Approve karke PR bhejo')}</button>`:''}
+ ${ready?approvalButton(p,false):''}
  ${['review','blocked'].includes(p.stage)?'<button data-cloud="discard">'+tr('Discard proposal','Fix hatao')+'</button>':''}</div>`;
  modal(tr('Review change','Change check karo'),body);
- if(ready)verifyTarget(p);
 }
 document.addEventListener('change',e=>{
+ if(e.target.id==='directOnly'){
+  setPreference('write-only',e.target.checked?'yes':'no');
+  refreshAutoUI();$('#directOnly')?.focus();return;
+ }
  if(e.target.id==='autoMode'){
   if(e.target.value==='ai'&&!confirm(tr('Allow automatic scanning to send selected public issues and files to OpenRouter free models? No paid model will be requested.','Auto agent public issues aur files OpenRouter free models ko bhejega. Paid model use nahi hoga. Allow?'))){e.target.value=autoMode();return}
   setPreference('mode',e.target.value);refreshAutoUI();
@@ -284,6 +331,11 @@ document.addEventListener('submit',e=>{
 document.addEventListener('click',async e=>{
  const b=e.target.closest('[data-cloud]');if(!b||b.disabled)return;
  const action=b.dataset.cloud;
+ if(action==='route-filter'){
+  routeFilter=b.dataset.filter===routeFilter?'all':b.dataset.filter;
+  const box=$('#fixQueue');box.innerHTML=queuePanel();
+  box.querySelector('[data-filter="'+routeFilter+'"]')?.focus();return;
+ }
  if(action==='auto-toggle'){
   setPreference('enabled',autoEnabled()?'no':'yes');refreshAutoUI();if(autoEnabled())runAutopilot();return;
  }
@@ -296,7 +348,7 @@ document.addEventListener('click',async e=>{
  b.disabled=true;cloudBusy=true;
  try{
   if(action==='unlink-public'){
-   await cloud('disconnect',{provider:'publisher'});account.publicPR='available';render();return;
+   await cloud('disconnect',{provider:'publisher'});account.publicPR='available';await reloadBoard();render();return;
   }
   if(action==='logout'){await cloud('logout',{});location.replace('/');return}
   if(action==='disconnect'){await cloud('disconnect',{});account.ai=false;setPreference('mode','basic');render();return}
@@ -316,10 +368,12 @@ document.addEventListener('click',async e=>{
    const approved=action==='approve'?
     pendingFixes().find(f=>f.id===b.dataset.id&&b.closest('#fixQueue')&&document.contains(b)&&!$('dialog').open):
     (b===$('[data-cloud=submit]')&&$('dialog').open?proposal:null);
-   if(!approved?.approval||approved.stage!=='review')return;
+   if(!approved?.approval||!canApprove(approved))return;
+   const {kind,target,destinationId,delegated}=approved.route;
+   if(b.dataset.route!==kind||b.dataset.dest!==target||b.dataset.repoId!==String(destinationId??''))return;
    b.textContent=tr('Checking and publishing…','Check karke PR bhej rahe hain…');
-   const {id,approval,repo}=approved;
-   const result=await cloud('submit',{id,approval,confirm:true,publicGrant:account.publicPR==='connected',target:account.login+'/'+repo.split('/')[1]});
+   const {id,approval}=approved;
+   const result=await cloud('submit',{id,approval,confirm:true,publicGrant:delegated,target,route:kind,destinationId,createFork:kind==='new'});
    modal('Pull request submitted',external(result.url,'View on GitHub','btn primary'));
    await reloadBoard();if(page==='dashboard')render();
   }
