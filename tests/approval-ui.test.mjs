@@ -7,7 +7,7 @@ const fix={id:'x'.repeat(43),repo:'alice/demo',ticket:'alice/demo#7',number:7,ti
  diff:'-bad\n+good',approval:'proof',login:'bob',stage:'review',created:Date.now()/1000,base:'main',branch:'patchharbor/demo',body:'Fix',sha:'abcd1234'};
 function dashboard(f,publicPR){
  const clicks=[],requests=[];
- const ui={document:{contains:()=>true,addEventListener:(key,fn)=>{if(key==='click')clicks.push(fn)}},
+ const ui={location:{hostname:'test.vercel.app'},document:{contains:()=>true,addEventListener:(key,fn)=>{if(key==='click')clicks.push(fn)}},
   tr:x=>x,esc:x=>x,external:(url,name)=>name,stamp:()=>'',fix:f,publicPR,
   $:()=>({open:false}),modal:()=>{},toast:()=>{},page:'dashboard',render:()=>{},dialogId:0,
   send:async(path,body)=>{requests.push({path,body});return {url:'https://github.com/alice/demo/pull/47'}}};
@@ -28,7 +28,7 @@ for(const auto of [true,false])test('inline approval for '+(auto?'autopilot':'ma
 });
 test('missing grant and expired approvals never show an inline submit action',async()=>{
  const connect=dashboard(fix,'available');
- assert.match(connect.html,/Enable one-click PRs/);
+ assert.match(connect.html,/Enable one-click PRs/);assert.match(connect.html,/state=public-pr/);
  assert.doesNotMatch(connect.html,/data-cloud="approve"/);
  const expired=dashboard({...fix,created:0},'connected');
  assert.doesNotMatch(expired.html,/data-cloud="approve"/);

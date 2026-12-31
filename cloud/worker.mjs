@@ -75,7 +75,7 @@ async function identity(req,env){
  return null;
 }
 async function flow(env,kind,sid='',viaVercel=false){
- const data={kind,sid,state:(viaVercel?'vc.':'')+random(),verifier:random()+random(),end:now()+1200};
+ const data={kind,sid,state:(viaVercel?(kind==='publish'?'vc.pr.':'vc.'):'')+random(),verifier:random()+random(),end:now()+1200};
  return {...data,cookie:cookie('flow',await cipher(env,'flow',data),1200)};
 }
 async function verifyFlow(req,env,url,kind,sid=''){
@@ -154,12 +154,17 @@ async function publicOAuth(req,env,url,u,viaVercel){
 }
 
 async function auth(req,env,url){
- const path=url.pathname,origin=env.PH_ORIGIN;
+ const origin=env.PH_ORIGIN;
  const app=await config(env);
  const viaVercel=req.headers.get('x-patchharbor-frontend')==='vercel';
  const state=url.searchParams.get('state')||'';
+ // Older Vercel Drops allow only the original GitHub routes. Preserve both
+ // callbacks without accepting arbitrary redirect destinations or client IDs.
+ if(viaVercel&&url.pathname==='/auth/github'&&state==='public-pr')url.pathname='/auth/publish';
+ if(viaVercel&&url.pathname==='/auth/authorized'&&state.startsWith('vc.pr.'))url.pathname='/auth/published';
+ const path=url.pathname;
  const callback=path==='/auth/authorized'||path==='/auth/model'||path==='/auth/published';
- const returningToVercel=callback&&/^vc\.[a-zA-Z0-9_-]{43}$/.test(state);
+ const returningToVercel=callback&&(path==='/auth/published'?/^vc\.pr\.[a-zA-Z0-9_-]{43}$/:/^vc\.[a-zA-Z0-9_-]{43}$/).test(state);
  if(viaVercel||returningToVercel){
   check(/^https:\/\/[a-z0-9-]+\.vercel\.app$/.test(env.PH_VERCEL_ORIGIN||''),'Use the main dashboard until this deployment is connected.',503);
   if(returningToVercel&&!viaVercel){
@@ -167,7 +172,8 @@ async function auth(req,env,url){
    // The PKCE verifier and flow cookie stay on Vercel. No session ID or provider token in the URL.
    const code=url.searchParams.get('code');
    check(/^[a-zA-Z0-9_.-]{4,512}$/.test(code||''),'Authorization cancelled or incomplete.');
-   return redirect(env.PH_VERCEL_ORIGIN+path+'?'+new URLSearchParams({state,code}));
+   const relay=path==='/auth/published'?'/auth/authorized':path;
+   return redirect(env.PH_VERCEL_ORIGIN+relay+'?'+new URLSearchParams({state,code}));
   }
   check(!callback||returningToVercel,'Start sign-in from this dashboard again.',403);
  }
@@ -317,7 +323,7 @@ async function api(req,env,path){
   return json({ok:true});
  }
  check(u.github,'Connect GitHub first.',401);
- if(path==='/api/unlink-public'){
+ if(path==='/api/unlink-public'||(path==='/api/disconnect'&&x.provider==='publisher')){
   await stmt(env,'DELETE FROM ph_publisher WHERE account=?',u.account).run();
   return json({ok:true});
  }

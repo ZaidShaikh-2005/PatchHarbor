@@ -93,7 +93,7 @@ test('Vercel public approval opt-in follows PKCE, preserves login and never publ
  const me=async()=>(await (await send('/api/me',session)).json()).user;
  const user=await me();
  assert.equal(user.publicPR,'available');
- const auth=await send('/auth/publish',session);
+ const auth=await send('/api/patchharbor?ph=auth/github&state=public-pr',session);
  const url=new URL(auth.headers.get('location'));
  assert.equal(url.searchParams.get('scope'),'public_repo');
  assert.equal(url.searchParams.get('redirect_uri'),site+'/auth/published');
@@ -101,11 +101,12 @@ test('Vercel public approval opt-in follows PKCE, preserves login and never publ
  assert(!url.search.includes('mock-not-real'));
  const cb='/auth/published?state='+url.searchParams.get('state')+'&code=demo';
  const relay=await worker.fetch(new Request(site+cb),env);
- assert.equal(relay.headers.get('location'),front+cb);
- assert.equal((await send(cb,session)).status,403);
- assert.equal((await send(cb,session+'; '+cookie(auth,'flow'))).status,303);
+ const via=cb.replace('/auth/published','/auth/authorized');
+ assert.equal(relay.headers.get('location'),front+via);
+ assert.equal((await send(via,session)).status,403);
+ assert.equal((await send(via,session+'; '+cookie(auth,'flow'))).status,303);
  assert.equal((await me()).publicPR,'connected');
- assert.equal((await send('/api/unlink-public',session,{account:user.account})).status,200);
+ assert.equal((await send('/api/disconnect',session,{account:user.account,provider:'publisher'})).status,200);
  assert.equal((await me()).publicPR,'available');
  assert.equal((await send('/setup/publisher',session)).status,404);
  assert.equal(writes,0);

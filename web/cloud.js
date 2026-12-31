@@ -56,7 +56,7 @@ function publicAccessPanel(){
 }
 function connectPublic(){
  return `<p class="small">${tr('Optional GitHub permission to read and write accessible public repositories. Saved encrypted for this account until disconnected or expired. Connecting never creates a fork or PR.','GitHub se accessible public repos ka read/write access milega. Permission account ke liye encrypted rahegi. Connect karne se fork ya PR nahi banega.')}</p>
- <a class="btn" target="_top" href="/auth/publish">${tr('Enable one-click PRs','One-click PRs chalu karo')}</a>`;
+ <a class="btn" target="_top" href="${location.hostname.endsWith('.vercel.app')?'/auth/github?state=public-pr':'/auth/publish'}" >${tr('Enable one-click PRs','One-click PRs chalu karo')}</a>`;
 }
 function repoStatus(){
  if(!repoAccess)return '<p>'+tr('Checking GitHub access…','GitHub access check ho raha hai…')+'</p>';
@@ -296,7 +296,7 @@ document.addEventListener('click',async e=>{
  b.disabled=true;cloudBusy=true;
  try{
   if(action==='unlink-public'){
-   await cloud('unlink-public',{});account.publicPR='available';render();return;
+   await cloud('disconnect',{provider:'publisher'});account.publicPR='available';render();return;
   }
   if(action==='logout'){await cloud('logout',{});location.replace('/');return}
   if(action==='disconnect'){await cloud('disconnect',{});account.ai=false;setPreference('mode','basic');render();return}
