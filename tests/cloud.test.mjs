@@ -522,3 +522,80 @@ test('advanced fixes use the requested branch and zoom in on a function in a lar
   assert.equal(calls,2);
  }finally{globalThis.fetch=prior}
 });
+
+test('free AI targets the linked lines and retries once with a different format, with no GitHub writes',async t=>{
+ const prior=globalThis.fetch,writes=posts.length;
+ const file='examples/window.py',old='        return f"{ratio:.0%}"';
+ const content='# padding\r\n'.repeat(1500)+old+'\r\n'+'# tail\r\n'.repeat(3200);
+ const target={...issue,number:25,title:'Distinguish rounding from a threshold',body:'See '+file+'#L1501-L1501'};
+ const after='        return f"{ratio:.0%} ready={ratio >= LIMIT}"';
+ const patch={path:file,start_line:1501,end_line:1501,replacement:after,summary:'Display readiness. Test at the threshold.'};
+ const generate=()=>visit('bob','/api/generate',{...input,number:25,account:bob.account,mode:'ai'});
+ const answer=(content,finish_reason='stop')=>Response.json({choices:[{finish_reason,message:{content}}]});
+ const raw=()=>answer('PATCH 1501 1501\n'+after+'\nEND_PATCH');
+ const count=()=>d.prepare('SELECT count(*) AS n FROM ph_fix').get().n;
+ let responses=[],requests=[];
+ globalThis.fetch=async(url,opts)=>{
+  const path=new URL(url).pathname;
+  if(path===base+'/issues/25')return Response.json(target);
+  if(path===base+'/git/trees/'+a)return Response.json({tree:[{type:'blob',mode:'100644',path:file,size:content.length}]});
+  if(path===base+'/contents/'+file)return Response.json({type:'file',encoding:'base64',content:btoa(content),size:content.length,sha:b});
+  if(path==='/api/v1/chat/completions'){
+   requests.push(JSON.parse(opts.body));
+   return responses.shift();
+  }
+  return prior(url,opts);
+ };
+ const run=async(...replies)=>{
+  requests=[];responses=[...replies];
+  d.exec("DELETE FROM ph_limit WHERE action='generate'");
+  const res=await generate();
+  assert.equal(requests.length,replies.length);
+  assert.equal(posts.length,writes);
+  for(const r of requests){
+   assert.equal(r.model,'openrouter/free');
+   const sent=JSON.parse(r.messages[1].content).files[0].content;
+   assert(sent.includes('1501|'+old));assert(sent.length<=23500);
+  }
+  assert.equal(requests[0].response_format.json_schema.strict,true);
+  if(requests.length===2){
+   assert.equal(requests[1].response_format,undefined);
+   assert.match(requests[1].messages[0].content,/END_PATCH/);
+  }
+  return {status:res.status,...await res.json()};
+ };
+ const valid=async(...replies)=>{
+  const n=count(),r=await run(...replies);
+  assert.equal(r.status,200,r.error);assert.equal(r.content,content.replace(old,after));
+  assert.equal(r.stage,'review');assert.equal(count(),n+1);
+  assert.equal((await visit('basic','/api/fix/'+r.id)).status,404);
+ };
+ try{
+  await t.test('structured text segments and CRLF',async()=>{
+   await valid(answer([{type:'text',text:JSON.stringify(patch)}]));
+  });
+  await t.test('incomplete, empty, invalid or unsupported schema results switch to raw replacement',async()=>{
+   await valid(answer(JSON.stringify(patch),'length'),raw());
+   await valid(answer(null),raw());
+   await valid(answer('unreadable'),raw());
+   await valid(new Response('',{status:404}),raw());
+  });
+  await t.test('missing text and out-of-context replies cannot create proposals',async()=>{
+   const n=count();
+   assert.match((await run(answer('bad'),answer(null))).error,/no answer/);
+   assert.match((await run(answer('bad'),answer('PATCH 1 1\nabc\nEND_PATCH'))).error,/outside/);
+   assert.match((await run(answer('bad'),answer('PATCH 1501 1501\nabc'))).error,/complete edit/);
+   assert.match((await run(answer('bad'),answer('PATCH 1501 1501\nabc\nEND_PATCH','length'))).error,/output space/);
+   assert.equal(count(),n);
+  });
+  await t.test('no retries on refusal, sensitive edits, revoked keys, rate limits or abstentions',async()=>{
+   const n=count();
+   assert.equal((await run(answer(JSON.stringify(patch),'content_filter'))).status,422);
+   assert.match((await run(answer(JSON.stringify({...patch,replacement:'private key'})))).error,/sensitive/);
+   assert.equal((await run(new Response('',{status:429}))).status,429);
+   assert.match((await run(new Response('',{status:401}))).error,/Reconnect/);
+   assert.equal((await run(answer(JSON.stringify({...patch,start_line:0,end_line:0,replacement:''})))).status,422);
+   assert.equal(count(),n);
+  });
+ }finally{globalThis.fetch=prior}
+});
