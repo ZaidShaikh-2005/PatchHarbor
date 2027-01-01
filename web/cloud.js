@@ -17,10 +17,54 @@ async function initCloud(){
   if(account){saved=[];await reloadBoard()}
  }catch{if(account)loadError='Unable to sync your dashboard. Reload before making changes.'}
 }
+// Dashboard and Worker ship separately. Check the same unified diff even
+// when the queue has no full file. Restrict this to a removed loop header
+// whose replacement (or surviving body) still starts one level deeper.
+function lostPythonLoop(diff){
+ const lines=diff.split(/\r?\n/);
+ if(!/^\+\+\+ b\/.+\.py$/.test(lines[1]))return false;
+ for(let i=2;i<lines.length;){
+  if(!lines[i].startsWith('-')){i++;continue}
+  const start=i;
+  while(lines[i]?.startsWith('-'))i++;
+  const loop=lines[start].match(/^-([ \t]*)(?:(?:async[ \t]+)?for|while)\b[^#]+:\s*(?:#.*)?$/);
+  if(!loop)continue;
+  for(let j=i;j<lines.length&&/^[ +]/.test(lines[j]);j++){
+   const next=lines[j].slice(1);
+   if(/^\s*(?:#|$)/.test(next))continue;
+   if(next.startsWith(loop[1])&&/^[ \t]/.test(next.slice(loop[1].length)))return true;
+   break;
+  }
+ }
+ return false;
+}
+// Validate at both entry points, including proposals saved by older Workers.
+// Never mutate a stored proposal or infer that the model executed tests.
+function reviewDraft(f){
+ if(f.stage!=='review'||!f.diff||f.mode==='basic')return f;
+ if(lostPythonLoop(f.diff)){
+  const blocked={...f,stage:'blocked',summary:tr('A Python loop was removed but its body is still indented. Generate a new draft that preserves the loop.','Python loop hat gaya hai par uska code abhi bhi indented hai. Loop rakh kar naya draft banao.')};
+  delete blocked.approval;
+  return blocked;
+ }
+ return f;
+}
+function reviewSummary(f){
+ const text=f.summary||'';
+ if(f.stage!=='review'||f.mode!=='ai'||!f.diff)return text;
+ const path=f.diff.split('\n',2)[1]?.replace(/^\+\+\+ b\//,'')||'';
+ const tests=/(?:^|\/)(?:tests?\/|__tests__\/|test_|[^/]+(?:_test|\.test|\.spec|Test)\.)/i.test(path);
+ if(/\b(?:all )?tests? (?:pass(?:ed)?|ran|succeeded)\b|\b(?:ran|executed) (?:the )?(?:unit )?tests?\b/i.test(text)||
+    (!tests&&/\b(?:tests? cover(?:s|ed)?|(?:add(?:ed|s)?|wrote|includes?) (?:new )?(?:unit |regression )?tests?)\b/i.test(text))){
+  const notice=text.match(/^(?:Check the project’s issue claim instructions before submitting\. No comment was posted\. |This draft changes one file only\. The separate test file mentioned in the issue is unchanged\. )+/)?.[0]||'';
+  return notice+tr('Review the diff. PatchHarbor has not verified the test claims in the AI summary.','Diff dekho. AI ke tests ke daave verify nahi hue hain.');
+ }
+ return text;
+}
 async function reloadBoard(){
  const state=await cloud('dashboard');
  if(state.account!==account?.account)throw Error('Account changed. Please reload.');
- saved=state.saved.filter(validItem);fixes=state.fixes;
+ saved=state.saved.filter(validItem);fixes=state.fixes.map(reviewDraft);
 }
 function accountHeader(){
  const a=$('#accountButton');
@@ -72,7 +116,7 @@ function repoStatus(){
   external(manage||account.install,manage?tr('Manage repositories','Repo access dekho'):'Choose repositories','btn');
 }
 // Autopilot runs when the signed-in workspace is open; each scan is bounded server-side.
-let autoBusy=false,autoState='waiting',autoNext=0,autoError='',autoTimer=null,autoOwner='';
+let autoBusy=false,autoState='waiting',autoNext=0,manualNext=0,autoError='',autoTimer=null,autoOwner='';
 const autoPref=k=>'ph-auto-'+account?.account+'-'+k;
 function preference(k,defaultValue){try{return localStorage.getItem(autoPref(k))??defaultValue}catch{return defaultValue}}
 function setPreference(k,v){try{localStorage.setItem(autoPref(k),v)}catch{}}
@@ -96,11 +140,21 @@ function scanReport(){
  return '<p class="small" id="scanReport">'+esc(parts.join(' · '))+
   (reasons.length?'<br>'+esc(tr('Skipped — ','Skip hue — ')+reasons.join(' · ')):'')+'</p>';
 }
+function autoBadge(){
+ if(!autoEnabled())return tr('Paused','Paused');
+ if(autoBusy)return tr('Scanning','Scan chal raha hai');
+ if(autoState==='queue-full')return tr('Queue full','Queue full');
+ if(autoError||loadError)return tr('Check error','Error dekho');
+ if(autoNext>Date.now())return tr('Waiting','Agli scan ka wait');
+ return tr('Ready','Ready');
+}
 function autoStatusText(){
  if(!autoEnabled())return tr('Paused. Your existing proposals are saved.','Pause hai. Purane fixes saved hain.');
  if(autoBusy)return tr('Searching GitHub and preparing a safe patch…','GitHub issues dhoondh kar fix ban raha hai…');
+ if(autoState==='available')return tr('You can search now or wait for the automatic scan.','Abhi search karo ya automatic scan ka wait karo.');
+ if(autoState==='blocked')return tr('Draft failed review. See the reason in the queue.','Draft check mein fail hua. Wajah queue mein dekho.');
  if(autoState==='ready')return tr('New proposal ready for your approval.','Naya fix approval ke liye ready hai.');
- if(autoState==='cooldown')return tr('Waiting for the next scan. No new search ran.','Agli scan ka wait hai. Nayi search nahi hui.');
+ if(autoState==='cooldown')return tr('No new search ran. The scan limit is still active.','Nayi search nahi hui. Scan ki limit abhi active hai.');
  if(autoState==='queue-full')return tr('Review your current queue before scanning again.','Pehle queue ke fixes review karo.');
  if(autoState==='no-match')return tr('No draft passed the checks this time.','Is baar koi draft checks pass nahi kar paya.');
  if(autoError)return autoError;
@@ -108,11 +162,12 @@ function autoStatusText(){
 }
 function autoPanel(){
  const active=autoEnabled(),n=pendingFixes().length;
- return `<div class="line"><h2>${tr('Autopilot','Auto agent')}</h2><span class="chip ${active?'easy':''}">${active?tr('ON','ON'):tr('Paused','Paused')}</span></div>
+ return `<div class="line"><h2>${tr('Autopilot','Auto agent')}</h2><span class="chip ${active?'easy':''}">${autoBadge()}</span></div>
  <p>${tr('Finds public issues, prepares changes and saves them for your approval. It never opens a PR automatically.','Khud public issues dhoondhta hai, fixes banata hai aur approval ke liye save karta hai. Khud PR nahi bhejta.')}</p>
  <div class="auto-metrics"><div><strong>${n}</strong><span>${tr('Awaiting approval','Approval pending')}</span></div><div><strong>${esc(autoMode()==='ai'?'AI + Basic':'Basic Free')}</strong><span>${tr('Fix mode','Fix mode')}</span></div></div>
  <div class="auto-status" role="status"><i class="${autoBusy?'scanning':''}"></i><span>${esc(autoStatusText())}
-  ${active&&!autoBusy&&autoNext>Date.now()&&autoState!=='queue-full'?'<br>'+esc(tr('Next check at ','Agla check ')+new Date(autoNext).toLocaleTimeString()):''}</span></div>
+  ${active&&!autoBusy&&autoNext>Date.now()&&autoState!=='queue-full'?'<br>'+esc(tr('Next check at ','Agla check ')+new Date(autoNext).toLocaleTimeString()):''}
+  ${active&&!autoBusy&&manualNext>Date.now()&&manualNext<autoNext?'<br>'+esc(tr('Search now available at ','Abhi dhoondo phir chalega ')+new Date(manualNext).toLocaleTimeString()):''}</span></div>
  ${scanReport()}
  <label class="field">${tr('Automatic mode','Auto mode')}<select id="autoMode"><option value="basic" ${autoMode()==='basic'?'selected':''}>Basic Free · ₹0</option><option value="ai" ${autoMode()==='ai'?'selected':''} ${account.ai?'':'disabled'}>Basic + Advanced AI · Free models</option></select></label>
  <p class="small">${account.ai?tr('AI mode sends selected public issue and file context to OpenRouter. Only enable if you agree.','AI mode public issue aur file context OpenRouter ko bhejta hai. Agree ho tab enable karo.'):tr('For code, tests, accessibility and other complex fixes, connect OpenRouter in the sidebar.','Code, tests, accessibility aur complex fixes ke liye sidebar mein OpenRouter connect karo.')}</p>
@@ -167,8 +222,8 @@ function approveText(f){
   tr('Approve & submit PR','Approve karke PR bhejo');
 }
 function canApprove(f){
- return routeOf(f)!=='unknown'&&!!f.route.target&&f.login===account.login&&
-  f.route.delegated===(account.publicPR==='connected')&&f.stage==='review'&&Date.now()/1000-f.created<86400;
+ return reviewDraft(f).stage==='review'&&routeOf(f)!=='unknown'&&!!f.route.target&&f.login===account.login&&
+  f.route.delegated===(account.publicPR==='connected')&&Date.now()/1000-f.created<86400;
 }
 function approvalButton(f,inline){
  if(!canApprove(f))return routeOf(f)==='unknown'?'':'<p>'+tr('Refresh to check current access.','Access check karne ke liye refresh karo.')+'</p>';
@@ -179,7 +234,7 @@ function inlineReview(f){
  return `<article class="queued-fix path-${kind}">
   <div class="line"><strong>${external('https://github.com/'+f.repo+'/issues/'+f.ticket.split('#')[1],f.ticket)}</strong><span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'} · ${f.auto?'Auto':'Manual'}</span></div>
   <div class="path-meta"><b>${routeLabel(kind)}</b><span>${sizeLabel(f.route?.sizeKB)}</span></div>
-  <h3>${esc(f.title)}</h3><p>${esc(f.summary)}</p>
+  <h3>${esc(f.title)}</h3><p>${esc(reviewSummary(f))}</p>
   ${diffPreview(f.diff)}
   ${routeNote(f)}
   <details><summary>${tr('PR description and branch','PR ka text aur branch')}</summary><p>${esc(f.branch)}</p><pre>${esc(f.body)}</pre></details>
@@ -200,12 +255,15 @@ function routeGroups(pending,cards){
  <div class="line path-summary"><span class="small">${tr('Size is an estimate for the source repository.','Size original repo ka estimate hai.')}</span><button type="button" data-cloud="route-filter" data-filter="all" aria-pressed="${routeFilter==='all'}">${tr('Show all','Sab dikhao')} · ${pending.length}</button></div>${sections}`;
 }
 function queuePanel(){
- const pending=pendingFixes(),others=fixes.filter(f=>!pending.includes(f));
+ const pending=pendingFixes();
+ const blocked=fixes.filter(f=>f.stage==='blocked'&&f.summary&&Date.now()/1000-f.created<86400);
+ const others=fixes.filter(f=>!pending.includes(f)&&!blocked.includes(f));
  const cards=rows=>rows.map(f=>pending.includes(f)&&f.diff&&f.approval?inlineReview(f):`<div class="cloud-job"><div><p>${esc(f.ticket)} · ${stamp(f.created*1000)}</p><h3>${esc(f.title)}</h3><span class="chip easy">${pending.includes(f)?tr('Approval pending','Approval pending'):esc(f.stage==='review'?'expired':f.stage)}</span> <span class="chip">${f.mode==='basic'?'Basic Free':'Advanced AI'}</span> <span class="chip">${f.auto?'Auto':'Manual'}</span></div>
  <button class="${pending.includes(f)?'primary':''}" data-cloud="open" data-id="${esc(f.id)}">${pending.includes(f)?tr('Review fix','Fix dekho'):'Details'}</button></div>`).join('');
  return `<div class="line"><h2>${tr('Approval queue','Approval queue')} · ${pending.length}</h2><button data-cloud="reload">Refresh</button></div>
+ ${blocked.map(f=>`<div class="cloud-job"><div><strong>${esc(f.ticket)} · ${tr('Approval blocked','Approval roka gaya')}</strong><p>${esc(f.summary)}</p></div><button data-cloud="open" data-id="${esc(f.id)}">${tr('Details','Details')}</button></div>`).join('')}
  ${account.github?routeGroups(pending,cards):''}
- ${pending.length?'':`<p>${tr('No fixes waiting. Autopilot will add reliable proposals here, or prepare one manually below.','Abhi approval pending nahi hai. Auto agent yahan fixes add karega, ya neeche manual fix banao.')}</p>`}
+ ${pending.length?'':`<p>${tr('No drafts awaiting approval. You can also prepare one manually below.','Abhi approval pending nahi hai. Auto agent yahan fixes add karega, ya neeche manual fix banao.')}</p>`}
  ${others.length?`<details class="history"><summary>${tr('Previous fixes and pull requests','Purane fixes aur PRs')} · ${others.length}</summary>${cards(others)}</details>`:''}`;
 }
 function refreshAutoUI(){
@@ -215,22 +273,45 @@ function refreshAutoUI(){
 }
 async function runAutopilot(force=false){
  if(!account?.github||!autoEnabled()||autoBusy||cloudBusy||loadError||page!=='dashboard'||document.hidden)return;
- if(autoOwner!==account.account){autoNext=0;autoOwner=account.account;autoState='waiting';autoError=''}
- if(!force&&Date.now()<autoNext)return;
- if(pendingFixes().length>=5){autoState='queue-full';refreshAutoUI();return}
- autoBusy=true;autoError='';autoState='scanning';autoNext=Date.now()+600000;refreshAutoUI();
+ if(autoOwner!==account.account){autoNext=0;manualNext=0;autoOwner=account.account;autoState='waiting';autoError=''}
+ if(!force&&Date.now()<autoNext){
+  if(manualNext&&Date.now()>=manualNext){
+   manualNext=0;
+   if(autoState==='cooldown')autoState='available';
+   const panel=$('#autoPanel');if(panel)panel.innerHTML=autoPanel();
+  }
+  return;
+ }
+ if(pendingFixes().length>=5){autoState='queue-full';manualNext=0;refreshAutoUI();return}
+ if(force&&manualNext>Date.now()){
+  if(autoState!=='blocked')autoState='cooldown';
+  refreshAutoUI();return;
+ }
+ const previousNext=autoNext;
+ autoBusy=true;autoError='';autoState='scanning';autoNext=Date.now()+600000;manualNext=0;refreshAutoUI();
  const key=account.account,mode=autoMode();
  try{
   const r=await cloud('autoscan',{mode,aiConsent:mode==='ai',writeOnly:writeOnly()});
   if(account?.account!==key)return;
   autoState=r.status;
-  if(Number.isSafeInteger(r.nextAt))autoNext=r.nextAt*1000;
+  // The manual quota resets at a clock boundary. The automatic timer
+  // runs ten minutes from the scan, even after a manual cooldown response.
   const report=r.status==='cooldown'?r.last:r;
+  if(r.status==='cooldown'){
+   if(Number.isSafeInteger(r.nextAt))manualNext=r.nextAt*1000;
+   const schedule=Number.isSafeInteger(report?.nextAt)?report.nextAt*1000:previousNext;
+   autoNext=Math.max(schedule,manualNext)||autoNext;
+  }else{
+   if(Number.isSafeInteger(r.nextAt))autoNext=r.nextAt*1000;
+   if(Number.isSafeInteger(r.manualAt))manualNext=r.manualAt*1000;
+   else if(Number.isSafeInteger(r.scannedAt))manualNext=(Math.floor(r.scannedAt/600)+1)*600000;
+  }
   if(['ready','no-match'].includes(report?.status)&&report.scannedAt){
    const {scannedAt,seen,checked,created,skips}=report;
    setPreference('last-scan',JSON.stringify({scannedAt,seen,checked,created,skips}));
   }
   await reloadBoard();
+  if(r.status==='ready'&&r.id&&fixes.some(f=>f.id===r.id&&f.stage==='blocked'))autoState='blocked';
  }catch(e){if(account?.account===key){autoState='error';autoError=e.message;}}
  finally{autoBusy=false;if(account?.account===key)refreshAutoUI()}
 }
@@ -316,12 +397,13 @@ function solveDialog(i){
   <p class="small">${tr('No code is run or posted during generation.','Is step mein code run ya post nahi hoga.')}</p>`);
 }
 function previewProposal(p){
+ p=reviewDraft(p);
  proposal=p;
  const target=p.route?.target||p.destination;
  const expired=Date.now()/1000-p.created>=86400;
  const ready=p.stage==='review'&&!expired;
  const body=`<div class="meta">${external(url(p),key(p))} · ${esc(p.stage)} · ${p.mode==='basic'?'Basic Free':'Advanced AI'}</div>
- <p>${esc(p.summary)}</p>
+ <p>${esc(reviewSummary(p))}</p>
  <h3>${esc(p.path)}</h3>${diffPreview(p.diff)}
  <details><summary>${tr('Full proposed file','Puri file')}</summary><pre>${esc(p.content)}</pre></details>
  <h3>${tr('Public pull request','Public pull request')}</h3>
