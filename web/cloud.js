@@ -71,7 +71,7 @@ function repoStatus(){
   external(manage||account.install,manage?tr('Manage repositories','Repo access dekho'):'Choose repositories','btn');
 }
 // Autopilot runs when the signed-in workspace is open; each scan is bounded server-side.
-let autoBusy=false,autoState='waiting',autoLast=0,autoError='',autoTimer=null;
+let autoBusy=false,autoState='waiting',autoNext=0,autoError='',autoTimer=null,autoOwner='';
 const autoPref=k=>'ph-auto-'+account?.account+'-'+k;
 function preference(k,defaultValue){try{return localStorage.getItem(autoPref(k))??defaultValue}catch{return defaultValue}}
 function setPreference(k,v){try{localStorage.setItem(autoPref(k),v)}catch{}}
@@ -79,13 +79,29 @@ function autoEnabled(){return preference('enabled','yes')==='yes'}
 function writeOnly(){return preference('write-only','no')==='yes'}
 function autoMode(){return account?.ai&&preference('mode','basic')==='ai'?'ai':'basic'}
 function pendingFixes(){return fixes.filter(f=>f.stage==='review'&&Date.now()/1000-f.created<86400)}
+function scanReport(){
+ let data;
+ try{data=JSON.parse(preference('last-scan','null'))}catch{return ''}
+ if(!data||!Number.isSafeInteger(data.scannedAt)||Date.now()/1000-data.scannedAt>86400)return '';
+ const time=new Date(data.scannedAt*1000).toLocaleTimeString();
+ const count=n=>Number.isSafeInteger(n)&&n>=0?n:0;
+ const labels={rules:tr('project rules or eligibility','project rules ya eligibility'),
+  duplicate:tr('already seen','pehle dekhe'),mode:tr('mode, scan limit or insufficient detail','mode, scan limit ya kam detail'),
+  files:tr('no matching edit','matching edit nahi'),model:tr('AI draft rejected','AI draft reject hua')};
+ const reasons=Object.entries(labels).filter(([k])=>count(data.skips?.[k])).map(([k,name])=>count(data.skips[k])+' '+name);
+ const parts=[tr('Last scan ','Pichhla scan ')+time,
+  count(data.seen)+tr(' issues found',' issues mile'),count(data.checked)+tr(' checked',' check kiye'),
+  count(data.created)+tr(' queued',' queue mein')];
+ return '<p class="small" id="scanReport">'+esc(parts.join(' · '))+
+  (reasons.length?'<br>'+esc(tr('Skipped — ','Skip hue — ')+reasons.join(' · ')):'')+'</p>';
+}
 function autoStatusText(){
  if(!autoEnabled())return tr('Paused. Your existing proposals are saved.','Pause hai. Purane fixes saved hain.');
  if(autoBusy)return tr('Searching GitHub and preparing a safe patch…','GitHub issues dhoondh kar fix ban raha hai…');
  if(autoState==='ready')return tr('New proposal ready for your approval.','Naya fix approval ke liye ready hai.');
- if(autoState==='cooldown')return tr('Recently scanned. Next scan runs automatically.','Abhi scan hua tha. Agla scan automatically hoga.');
+ if(autoState==='cooldown')return tr('Waiting for the next scan. No new search ran.','Agli scan ka wait hai. Nayi search nahi hui.');
  if(autoState==='queue-full')return tr('Review your current queue before scanning again.','Pehle queue ke fixes review karo.');
- if(autoState==='no-match')return tr('No reliable match this scan. Will search again automatically.','Is scan mein safe fix nahi mila. Dobara automatically dhoondhega.');
+ if(autoState==='no-match')return tr('No draft passed the checks this time.','Is baar koi draft checks pass nahi kar paya.');
  if(autoError)return autoError;
  return tr('Ready to search automatically.','Automatically dhoondhne ke liye ready.');
 }
@@ -94,14 +110,16 @@ function autoPanel(){
  return `<div class="line"><h2>${tr('Autopilot','Auto agent')}</h2><span class="chip ${active?'easy':''}">${active?tr('ON','ON'):tr('Paused','Paused')}</span></div>
  <p>${tr('Finds public issues, prepares changes and saves them for your approval. It never opens a PR automatically.','Khud public issues dhoondhta hai, fixes banata hai aur approval ke liye save karta hai. Khud PR nahi bhejta.')}</p>
  <div class="auto-metrics"><div><strong>${n}</strong><span>${tr('Awaiting approval','Approval pending')}</span></div><div><strong>${esc(autoMode()==='ai'?'AI + Basic':'Basic Free')}</strong><span>${tr('Fix mode','Fix mode')}</span></div></div>
- <div class="auto-status" role="status"><i class="${autoBusy?'scanning':''}"></i><span>${esc(autoStatusText())}</span></div>
+ <div class="auto-status" role="status"><i class="${autoBusy?'scanning':''}"></i><span>${esc(autoStatusText())}
+  ${active&&!autoBusy&&autoNext>Date.now()&&autoState!=='queue-full'?'<br>'+esc(tr('Next check at ','Agla check ')+new Date(autoNext).toLocaleTimeString()):''}</span></div>
+ ${scanReport()}
  <label class="field">${tr('Automatic mode','Auto mode')}<select id="autoMode"><option value="basic" ${autoMode()==='basic'?'selected':''}>Basic Free · ₹0</option><option value="ai" ${autoMode()==='ai'?'selected':''} ${account.ai?'':'disabled'}>Basic + Advanced AI · Free models</option></select></label>
  <p class="small">${account.ai?tr('AI mode sends selected public issue and file context to OpenRouter. Only enable if you agree.','AI mode public issue aur file context OpenRouter ko bhejta hai. Agree ho tab enable karo.'):tr('For code, tests, accessibility and other complex fixes, connect OpenRouter in the sidebar.','Code, tests, accessibility aur complex fixes ke liye sidebar mein OpenRouter connect karo.')}</p>
  <label class="direct-scan"><input id="directOnly" type="checkbox" ${writeOnly()?'checked':''}>
  <span><strong>${tr('Scan only repositories with write access','Sirf write access wale repos scan karo')}</strong>
  <small>${writeOnly()?tr('Only direct branches in future scans. Existing proposals and manual fixes stay available.','Agli scan mein sirf direct branch wale repos. Purane aur manual fixes rahenge.'):tr('Search writable repositories first, then existing forks and other public projects.','Pehle write access, phir existing forks, phir baaki public projects.')}</small></span></label>
  <div class="cloud-actions"><button data-cloud="auto-toggle" class="${active?'':'primary'}">${active?tr('Pause','Pause'):tr('Resume autopilot','Auto start karo')}</button><button data-cloud="auto-now" ${autoBusy||!active?'disabled':''}>${tr('Search now','Abhi dhoondo')}</button></div>
- <p class="small">${tr('Scans every 10 minutes while this dashboard is active. Up to five pending proposals. Only your approval can publish a change.','Dashboard active ho toh har 10 minute scan. Max 5 pending fixes. Tumhare approval par hi PR jayega.')} ${autoLast?tr('Last scan: ','Last scan: ')+esc(new Date(autoLast).toLocaleTimeString()):''}</p>`;
+ <p class="small">${tr('Scans every 10 minutes while this dashboard is visible. Switching tabs pauses new scans. Only your approval can publish a change.','Dashboard dikhta rahe toh har 10 minute scan hoga. Doosre tab par nayi scan rukegi. Tumhare approval par hi PR jayega.')}</p>`;
 }
 function diffPreview(diff){
  return '<pre class="change">'+diff.split('\n').map(line=>`<span class="${line.startsWith('+')?'plus':line.startsWith('-')?'minus':''}">${esc(line)}</span>`).join('\n')+'</pre>';
@@ -196,14 +214,20 @@ function refreshAutoUI(){
 }
 async function runAutopilot(force=false){
  if(!account?.github||!autoEnabled()||autoBusy||cloudBusy||loadError||page!=='dashboard'||document.hidden)return;
- if(!force&&Date.now()-autoLast<600000)return;
+ if(autoOwner!==account.account){autoNext=0;autoOwner=account.account;autoState='waiting';autoError=''}
+ if(!force&&Date.now()<autoNext)return;
  if(pendingFixes().length>=5){autoState='queue-full';refreshAutoUI();return}
- autoBusy=true;autoError='';autoState='scanning';autoLast=Date.now();refreshAutoUI();
+ autoBusy=true;autoError='';autoState='scanning';autoNext=Date.now()+600000;refreshAutoUI();
  const key=account.account,mode=autoMode();
  try{
   const r=await cloud('autoscan',{mode,aiConsent:mode==='ai',writeOnly:writeOnly()});
   if(account?.account!==key)return;
   autoState=r.status;
+  if(Number.isSafeInteger(r.nextAt))autoNext=r.nextAt*1000;
+  if(['ready','no-match'].includes(r.status)&&r.scannedAt){
+   const {scannedAt,seen,checked,created,skips}=r;
+   setPreference('last-scan',JSON.stringify({scannedAt,seen,checked,created,skips}));
+  }
   await reloadBoard();
  }catch(e){if(account?.account===key){autoState='error';autoError=e.message;}}
  finally{autoBusy=false;if(account?.account===key)refreshAutoUI()}
@@ -269,6 +293,12 @@ function modeConsent(mode){
  tr('I agree to send this public issue and relevant files to OpenRouter.','Public issue aur relevant files OpenRouter ko bhejne ki permission deta hoon.');
 }
 function solveDialog(i){
+ const report=(i.title||'')+'\n'+(i.body||'');
+ if(/\.github\/workflows\/[\w.-]+\.ya?ml\b/i.test(report)&&
+    /(?:^\s*(?:\[ci\]|ci\b)|\b(?:github actions?|workflow|ci jobs?|smoke jobs?|ci matrix)\b)/i.test(i.title||'')){
+  modal(tr('Workflow change','Workflow change'),'<p>'+tr('This issue needs a GitHub Actions edit. PatchHarbor cannot change workflows. No AI request was sent.','Isme GitHub Actions workflow badalna hai. PatchHarbor workflow edit nahi karta. AI request nahi gayi.')+'</p>'+external(url(i),'Open on GitHub','btn'));
+  return;
+ }
  if(!account?.github){
   modal(tr('Prepare fix','Fix taiyaar karo'),`<p>${tr('Sign in with GitHub to prepare either kind of fix.','Basic ya Advanced fix ke liye GitHub login karo.')}</p><pre>${esc(url(i))}</pre><button data-cloud="dashboard" class="primary">Dashboard</button>`);
   return;
@@ -278,7 +308,7 @@ function solveDialog(i){
   <label class="field">${tr('Fix mode','Fix mode')}<select id="fixMode"><option value="basic">Basic Free · No API key</option><option value="ai" ${account.ai?'':'disabled'}>Advanced AI · ${account.ai?'OpenRouter':'Connect OpenRouter first'}</option></select></label>
   <p id="modeDetails">${modeDetails('basic')}</p>
   ${account.ai?'':'<a href="/auth/ai" target="_top">Connect OpenRouter for Advanced AI</a>'}
-  <label class="field">${tr('File path (optional)','File ka path (optional)')}<input id="filePath" maxlength="160" placeholder="README.md"></label>
+  <label class="field">${tr('File path (optional)','File ka path (optional)')}<input id="filePath" maxlength="160" placeholder="${tr('Auto-select from the issue','Issue se file khud chunega')}"></label>
   <label class="confirm"><input type="checkbox" id="sendOK"><span id="modeConsent">${modeConsent('basic')}</span></label>
   <div class="cloud-actions"><button class="primary" data-cloud="generate" disabled>${tr('Generate fix','Fix banao')}</button></div>
   <p class="small">${tr('No code is run or posted during generation.','Is step mein code run ya post nahi hoga.')}</p>`);

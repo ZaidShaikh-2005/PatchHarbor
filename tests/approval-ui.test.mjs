@@ -71,3 +71,32 @@ test('write-only switch is per account and passed to every scan',async()=>{
   (async()=>{await runAutopilot(true);account.account='alice';await runAutopilot(true)})()`,ui);
  assert.deepEqual(log,[true,false]);
 });
+test('scan details survive cooldown and do not cross accounts or record fake scans',async()=>{
+ const values=new Map();
+ const ui={document:{addEventListener:()=>{}},tr:x=>x,esc:x=>x,page:'dashboard',$:()=>null,
+  localStorage:{getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)}};
+ const [before,after,html,other]=await runInNewContext(source+`
+  account={login:'bob',github:true,account:'bob'};
+  const start=Math.floor(Date.now()/1000);
+  reloadBoard=async()=>{};
+  (async()=>{
+   cloud=async()=>({status:'no-match',seen:16,checked:3,created:0,scannedAt:start,nextAt:start+600,skips:{rules:2,model:1}});
+   await runAutopilot(true);
+   const before=scanReport();
+   cloud=async()=>({status:'cooldown',checked:0,nextAt:start+130});
+   await runAutopilot(true);
+   const after=scanReport(),html=autoPanel();
+   account.account='alice';
+   return [before,after,html,scanReport()];
+  })()`,ui);
+ assert.match(before,/16 issues found.*3 checked.*0 queued/);
+ assert.match(before,/2 project rules.*1 AI draft rejected/);
+ assert.equal(before,after);assert.equal(other,'');
+ assert.match(html,/No new search ran/);assert.match(html,/Next check at/);
+});
+test('workflow tasks never reach the generate dialog in Discover',()=>{
+ const ui={document:{addEventListener:()=>{}},tr:x=>x,url:()=>'',external:()=>'',modal:(title,text)=>{ui.result=text}};
+ runInNewContext(source+`
+  account={github:true};solveDialog({title:'Run tests in the checks workflow',body:'.github/workflows/checks.yml'});`,ui);
+ assert.match(ui.result,/No AI request was sent/);assert.doesNotMatch(ui.result,/Generate fix/);
+});

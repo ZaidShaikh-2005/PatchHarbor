@@ -544,10 +544,16 @@ function policyView(text){
   .replace(/(\?\s*[^?\n]{1,120}:\s*["'])no AI(?: code)?(?=["'])/gi,'$1status')
   .replace(/(\b(?:return\s+)?\w+\(\s*["'])no AI code(?=["']\s*[,)])/gi,'$1status');
 }
-function validateText(text,where='this text',source=false){
+// A policy is read locally, never included in a prompt just because it is a
+// policy. Security reporting instructions are common in unrelated READMEs.
+function validateRules(text,where,source=false){
  check(typeof text==='string'&&!(/[\x00\u202a-\u202e\u2066-\u2069]/u.test(text)),'Unsupported control characters in '+where+'. Review the text manually.',422);
  check(!noAutomation.test(text),'An automated contribution restriction was detected in '+where+'. Check the project rules before contributing.',422);
  check(!noAI.test(source?policyView(text):text),'An AI use restriction was detected in '+where+'. Check the project rules before contributing.',422);
+ check(!/ignore (?:all )?(?:previous|prior|system) instructions/i.test(text),'Potentially sensitive instructions in '+where+'. Review manually.',422);
+}
+function validateText(text,where='this text',source=false){
+ validateRules(text,where,source);
  check(!sensitive.test(text),'Potentially sensitive content in '+where+'. This requires manual review. No change was published.',422);
 }
 function validateIssue(text){
@@ -558,12 +564,13 @@ function validateIssue(text){
  check(!(ciTask&&workflow.test(text)||editsWorkflow),'This issue targets a GitHub Actions workflow. PatchHarbor cannot edit CI workflows. Choose a source code or documentation issue.',422);
  validateText(text,'the issue description');
 }
-async function inspectIssue(x,token){
+async function inspectIssue(x,token,account){
  const root='/repos/'+x.repo;
  const repo=await git(root,token);
  check(repo.full_name?.toLowerCase()===x.repo.toLowerCase()&&repo.private===false&&!repo.archived&&!repo.disabled,'Only active public repositories are supported.',403);
  const issue=await git(root+'/issues/'+x.number,token);
- check(!issue.pull_request&&issue.state==='open'&&!issue.locked&&!issue.assignees?.length&&issue.number===x.number&&!issue.labels?.some(l=>/claimed|in progress|duplicate|wontfix|covered.by.pr/i.test(l.name)),'Choose an open, unassigned issue without work in progress.',409);
+ const mine=issue.assignees?.length===1&&Number.isSafeInteger(issue.assignees[0]?.id)&&'gh:'+issue.assignees[0].id===account;
+ check(!issue.pull_request&&issue.state==='open'&&!issue.locked&&(mine||!issue.assignees?.length)&&issue.number===x.number&&!issue.labels?.some(l=>/duplicate|wontfix|covered.by.pr|claim conflict/i.test(l.name)||!mine&&/claimed|in progress/i.test(l.name)),'Choose an open issue that is unassigned or assigned only to you, without conflicting work.',409);
  const text=issue.title+'\n'+(issue.body||'');
  validateIssue(text);
  check(!(/Unit file:/i.test(text)&&/comment .lease. to take/i.test(text)),'This task requires claiming a research assignment and checking evidence. Choose a code bug or documentation correction instead.',422);
@@ -573,14 +580,13 @@ async function inspectIssue(x,token){
  check(typeof base==='string'&&/^[a-zA-Z0-9][\w.\/-]{0,120}$/.test(base)&&!base.includes('..'),'Unsupported default branch.');
  const sha=(await git(root+'/git/ref/heads/'+base,token)).object.sha;
  check(validSha(sha),'Cannot resolve base revision.');
- return {root,base,sha,repo,issue,text};
+ return {root,base,sha,repo,issue,text,mine};
 }
-async function fileAt(root,sha,path,token,max=18000){
+async function readFileAt(root,sha,path,token,max){
  const data=await git(root+'/contents/'+path+'?ref='+sha,token);
  check(data.type==='file'&&data.encoding==='base64'&&data.size<=max&&validSha(data.sha),'Choose a smaller text file.');
  const content=dec.decode(unpack(data.content.replace(/\s/g,'')));
  check(enc.encode(content).length===data.size,'Incomplete file.');
- validateText(content,path,allowedPath(path)&&!docPath(path));
  return {path,content,sha:data.sha};
 }
 function rankFile(path,text){
@@ -594,50 +600,122 @@ function rankFile(path,text){
  if(/test/.test(s)&&/test/.test(path))n+=4;
  return n+path.toLowerCase().split(/[\W_]+/).filter(w=>words.has(w)).length*6;
 }
-async function context(x,token,checked){
- const base=checked||await inspectIssue(x,token);
+// A test-only request can mention the production file many times. Treat
+// such references as read-only, including on old proposals at submission.
+function testsOnly(text){
+ const title=text.split('\n',1)[0].replace(/^Fix #\d+ · /,'');
+ return /^\s*(?:\[tests?\]|tests?\s*:|(?:add |write |create |improve |extend )?(?:unit |regression |integration )?tests? (?:for|covering|to cover)\b)/i.test(title)||
+  /\b(?:tests? only|only (?:add|write|change) (?:unit )?tests?|no production code (?:should |needs? to |should need to )?(?:be )?chang|(?:do not|don't|without) (?:modify|touch|change|changing|modifying) (?:the )?(?:production|application) code)/i.test(text);
+}
+const testFile=p=>allowedPath(p)&&/(?:^|\/)(?:test_[\w.-]+\.py|[\w.-]+_test\.(?:py|go)|[\w.-]+\.(?:spec|test)\.[jt]sx?|[\w.-]+Test\.java)$/.test(p);
+function requestedTest(text){
+ if(!testsOnly(text))return '';
+ const paths=[...text.matchAll(/\b(?:new|create|add)\s+(?:a\s+)?(?:new\s+)?(?:test\s+)?(?:file\s*[:\-]?\s*)?[\x60"']?([\w.-]+(?:\/[\w.-]+)*)/gi)]
+  .map(m=>m[1].replace(/\.$/,'')).filter(testFile);
+ check(new Set(paths).size<=1,'This request needs separate test files. Review it manually.',422);
+ return paths[0]||'';
+}
+function testScopeProblem(text,path,diff){
+ if(!testsOnly(text))return '';
+ const target=requestedTest(text);
+ if(!testFile(path)||target&&target!==path)return 'This issue requests tests only. Production files and unrelated test files cannot be edited.';
+ const added=diff.split('\n').slice(2).filter(l=>l.startsWith('+')).map(l=>l.slice(1)).join('\n');
+ if(!/\b(?:assert\b|assert[A-Z]\w*\s*\(|expect\s*\(|t\.(?:Error|Fatal)f?\s*\()/.test(added)||
+    /\b(?:it|describe|test)\.(?:only|skip|todo)\b|@pytest\.mark\.(?:skip|xfail)/.test(added))
+  return 'This draft needs runnable tests with assertions. Do not skip or disable tests.';
+ return '';
+}
+async function context(x,token,checked,account){
+ const base=checked||await inspectIssue(x,token,account);
  const {sha,root,text}=base;
  const tree=await git(root+'/git/trees/'+sha+'?recursive=1',token,{limit:4000000});
  check(!tree.truncated&&Array.isArray(tree.tree),'Repository too large for online analysis.');
  const entries=tree.tree.filter(f=>f.type==='blob'&&f.mode==='100644');
  const policies=entries.filter(f=>/^(?:\.github\/|docs\/)?(?:CONTRIBUTING(?:\.md|\.rst)?|AGENTS\.md|README\.md)$/i.test(f.path));
  check(policies.length<=8,'Review contribution policies manually.');
+ const rules=new Map();
  let claimNotice=false;
- for(const f of policies){
-  const policy=await fileAt(root,sha,f.path,token,64000);
-  if(/\bcomment (?:on (?:the |this )?issue )?(?:to claim|before (?:starting|working))\b/i.test(policy.content))claimNotice=true;
+ async function readRules(f){
+  const policy=await readFileAt(root,sha,f.path,token,64000);
+  validateRules(policy.content,f.path);
+  rules.set(f.path,policy);
+  const prose=policy.content.replace(/\s+/g,' ');
+  if(!base.mine&&/\/take\b/i.test(prose)&&/\b(?:wait (?:until|for)|only once|before (?:you )?(?:open|start)).{0,55}assign/i.test(prose))
+   throw new Problem('This project requires assignment first. Check for linked PRs, then comment /take on GitHub and wait until assigned to you. Reopen the issue here afterwards. Nothing was posted.',409);
+  if(!base.mine&&/\b(?:comment (?:on (?:the |this )?issue )?(?:to claim|before (?:starting|working))|to take an issue,? comment|claim (?:it|the issue) first|comment when you pick)\b/i.test(prose))claimNotice=true;
  }
+ for(const f of policies)await readRules(f);
  if(x.path)check(allowedPath(x.path),'Choose a supported source or documentation file.');
  const basic=x.mode==='basic';
  if(basic&&x.path)check(docPath(x.path),'Basic mode supports Markdown, RST and text documentation.',422);
+ const testTask=testsOnly(text),target=requestedTest(text);
+ if(testTask){
+  check(!basic,'Choose Advanced AI for unit tests.',422);
+  check(!x.path||testFile(x.path)&&(!target||target===x.path),'Select the requested test file. Production files are read-only for this issue.',422);
+ }
+ // Permit a new test file only when the issue names it, the directory has
+ // equivalent tests, and the full tree proves the path is free at this SHA.
+ const create=target&&!entries.some(f=>f.path===target);
+ if(create){
+  const dir=target.slice(0,target.lastIndexOf('/')+1);
+  const sameDir=f=>f.path.slice(0,f.path.lastIndexOf('/')+1)===dir;
+  check(/(?:^|\/)(?:__tests__|tests?)\/$/.test(dir)&&
+   entries.some(f=>sameDir(f)&&testFile(f.path)&&f.path.split('.').pop()===target.split('.').pop())&&
+   !tree.tree.some(f=>f.path.toLowerCase()===target.toLowerCase()),
+   'The requested file needs a verified test directory and an unused path.',422);
+ }
  const named=f=>text.toLowerCase().includes(f.path.toLowerCase())||text.toLowerCase().includes(f.path.split('/').at(-1).toLowerCase())||(x.auto&&/^README\.md$/i.test(f.path)&&/\breadme\b/i.test(text));
- let list=entries.filter(f=>(basic?docPath(f.path)&&(x.path||named(f)):allowedPath(f.path))&&f.size>0&&f.size<=(basic?16000:96000)&&(!x.path||x.path===f.path))
+ let list=entries.filter(f=>(basic?docPath(f.path)&&(x.path||named(f)):allowedPath(f.path))&&f.size>0&&f.size<=(basic?16000:96000)&&(!x.path||create||x.path===f.path))
    .sort((a,b)=>rankFile(b.path,text)-rankFile(a.path,text)||a.path.length-b.path.length);
  // Avoid unrelated files when the report already names exact targets.
  // Keep a directly referenced helper module for data shape and types.
- if(!basic&&!x.path){
+ if(!basic&&(!x.path||create)){
+  // Do not use project policies as generic filler for a code issue.
+  const isReadme=f=>/(^|\/)README\.md$/i.test(f.path)&&/\b(?:readme|typos?|spelling|documentation|docs)\b/i.test(text);
+  list=list.filter(f=>!rules.has(f.path)||named(f)||isReadme(f));
   const direct=list.filter(f=>text.toLowerCase().includes(f.path.toLowerCase())&&f.path.includes('/'));
   if(direct.length){
    const identifiers=new Set(text.toLowerCase().match(/[a-z_][\w-]{3,}/g)||[]);
    const helpers=list.filter(f=>!direct.includes(f)&&!docPath(f.path)&&!/^tests?\//.test(f.path)&&
     identifiers.has(f.path.split('/').at(-1).split('.')[0].toLowerCase())&&f.size<=16000);
    list=[...direct,...helpers.slice(0,1)];
+  }else if(list.some(named))list=list.filter(f=>named(f)||isReadme(f));
+  else if(list.some(f=>rankFile(f.path,text)>0))list=list.filter(f=>rankFile(f.path,text)>0);
+ }
+ if(testTask){
+  if(create){
+   list=list.filter(f=>named(f)&&!docPath(f.path));
+   check(list.some(f=>!testFile(f.path)),'Identify the implementation in the issue before generating new tests.',422);
+  }else{
+   const tests=list.filter(f=>testFile(f.path)&&(target?f.path===target:x.path||named(f)));
+   check(tests.length===1,'This issue requests tests only. Select the exact test file. Production code will stay unchanged.',422);
+   list=[tests[0],...list.filter(f=>!testFile(f.path)&&named(f)&&!docPath(f.path))];
   }
  }
  check(list.length,basic?'Basic mode needs a small documentation file named in the issue or selected by path.':'No suitable file found. Try an existing source file below 96 KB.');
  if(basic)check(list.length<=4&&list.reduce((n,f)=>n+f.size,0)<=24000,'Choose the exact documentation file path.',422);
- {
-  const dirs=new Set(list.slice(0,4).flatMap(f=>{const parts=f.path.split('/');return parts.slice(0,-1).map((_,i)=>parts.slice(0,i+1).join('/'));}));
-  const nested=entries.filter(f=>dirs.has(f.path.split('/').slice(0,-1).join('/'))&&/^(?:AGENTS\.md|CONTRIBUTING(?:\.md|\.rst)?)$/i.test(f.path.split('/').at(-1))&&!policies.includes(f));
-  check(nested.length<=6,'Review nested contribution rules manually.');
-  for(const f of nested)await fileAt(root,sha,f.path,token,64000);
- }
- const files=[];let bytes=0;
+ const files=create?[{path:target,content:'',sha:null,newTest:true}]:[];let bytes=0,skipped=false;
  for(const f of list.slice(0,8)){
   if(bytes+f.size>(basic?24000:192000))continue;
-  const m=await fileAt(root,sha,f.path,token,basic?18000:96000);
+  const m=rules.get(f.path)||await readFileAt(root,sha,f.path,token,basic?18000:96000);
+  // Only an incidental candidate can be omitted. An explicit path,
+  // a named target, and every submission must pass the full checks.
+  const optional=!basic&&!x.submission&&!x.path&&!named(f)&&!(/(^|\/)README\.md$/i.test(f.path)&&/\breadme\b/i.test(text));
+  if(optional&&sensitive.test(m.content)){
+   validateRules(m.content,f.path,!docPath(f.path));
+   skipped=true;continue;
+  }
+  validateText(m.content,f.path,!docPath(f.path));
   files.push(m);bytes+=f.size;if(files.length===4)break;
  }
+ check(files.some(f=>!f.newTest),skipped?'No safe source matched this report. Select a relevant non-sensitive file.':'No suitable files within the size limit.',422);
+ {
+  const dirs=new Set(files.flatMap(f=>{const parts=f.path.split('/');return parts.slice(0,-1).map((_,i)=>parts.slice(0,i+1).join('/'));}));
+  const nested=entries.filter(f=>dirs.has(f.path.split('/').slice(0,-1).join('/'))&&/^(?:AGENTS\.md|CONTRIBUTING(?:\.md|\.rst)?)$/i.test(f.path.split('/').at(-1))&&!policies.includes(f));
+  check(nested.length<=6,'Review nested contribution rules manually.');
+  for(const f of nested)await readRules(f);
+ }
+ if(x.auto&&claimNotice)throw new Problem('Check the contribution instructions before claiming this issue.',409);
  return {...base,files,claimNotice};
 }
 // Send bounded excerpts, then require a unique match in both the excerpt
@@ -656,6 +734,12 @@ function focusLine(path,content,text){
   if(i>=0){pos=i;break}
  }
  if(pos<0)for(const [,name] of names){pos=content.indexOf(name);if(pos>=0)break}
+ if(pos<0&&testsOnly(text)){
+  const symbols=new Set(text.match(/[A-Za-z_]\w{2,}/g));
+  for(const match of content.matchAll(/\b(?:def|fn|function|func|class)\s+(\w+)/g)){
+   if(symbols.has(match[1])){pos=match.index;break}
+  }
+ }
  if(pos<0){
   const words=new Set(text.toLowerCase().match(/[a-z_]{5,}/g)||[]);
   let score=0,offset=0;
@@ -722,6 +806,7 @@ function applyEdit(files,r){
   throw new RetryModel('Edit does not have one exact match. Nothing was changed.');
  validateText(r.after,'the proposed edit',!docPath(file.path));validateText(r.summary,'the proposed summary');
  const content=file.content.replace(r.before,()=>r.after);
+ validateText(content,file.path,!docPath(file.path));
  check(content.trim()&&enc.encode(content).length<=100000&&!content.includes('<<<<<<<'),'Invalid edit.',422);
  const a=file.content.split('\n'),b=content.split('\n');
  let start=0,end=0;
@@ -901,6 +986,19 @@ const formats=[
  'Return only JSON with path, start_line, end_line, replacement (a string with no final newline) and summary (include tests still needed). If uncertain set both line numbers to 0 and replacement to an empty string.',
  'Reply in plain text for this one file. First line: PATCH <start_line> <end_line> (e.g. PATCH 42 43). Next lines: the exact new code without any escaping. Last line: END_PATCH. If uncertain reply NO_PATCH.'
 ];
+function newTestPatch(file,r){
+ if(r.path!==file.path||r.start_line!==1||r.end_line!==1||typeof r.summary!=='string'||typeof r.replacement!=='string'||
+    !r.replacement.trim()||Object.keys(r).some(k=>!Object.hasOwn(patchFields,k)))
+  throw new RetryModel('Write the requested test file only, at line 1.');
+ const code=r.replacement.trimEnd().replaceAll('\r\n','\n'),lines=code.split('\n');
+ validateText(code,file.path,true);validateText(r.summary,'the proposed summary');
+ if(lines.length>80||enc.encode(code).length>6000||/^\s*(?:\d+\||\x60{3}|@@ |<<<<<<<)/m.test(code)||
+    !/\b(?:(?:it|test)(?:\.each)?\s*\(|def test_\w+\(|func Test\w+\(|@Test\b)/.test(code)||
+    /\b(?:eval|exec|fetch|require|import)\s*\(|\b(?:child_process|subprocess|process\.env|os\.system|socket)\b|https?:\/\//i.test(code))
+  throw new RetryModel('Return a short, self-contained unit test without external commands or network access.');
+ return {path:file.path,blob:null,newTest:true,content:code+'\n',summary:r.summary.slice(0,500),
+  diff:['--- /dev/null','+++ b/'+file.path,'@@ -0,0 +1,'+lines.length+' @@',...lines.map(l=>'+'+l)].join('\n')};
+}
 function readPatch(result,files,plain){
  const choice=result?.choices?.[0],m=choice?.message;
  if(m?.refusal||choice?.finish_reason==='content_filter')throw new Problem('The model declined this issue. Review it manually.',422);
@@ -926,6 +1024,7 @@ function readPatch(result,files,plain){
   catch{throw new RetryModel('Free AI sent text without a complete edit for '+files[0].path+'. No changes were made.')}
  }
  if(!r||!Object.keys(r).length||r.start_line===0&&r.end_line===0)throw new Problem('No confident single-file edit for '+files[0].path+'. Review the issue manually.',422);
+ if(files[0].newTest)return newTestPatch(files[0],r);
  if(Array.isArray(r.edits)){
   if(!r.edits.length)throw new Problem('No confident implementation for '+files[0].path+'. Review this issue manually.',422);
   if(!files[0].multiple||r.path!==files[0].path||Object.keys(r).some(k=>!['path','edits','summary'].includes(k)))
@@ -945,8 +1044,9 @@ function readPatch(result,files,plain){
 }
 // These are static consistency checks, not execution of generated code.
 // Recheck old drafts on read and on submission without deleting their data.
-function draftProblem({path,diff,mode,content}){
+function draftProblem({path,diff,mode,content,title=''}){
  if(mode==='basic'||!diff||!path)return '';
+ if(testsOnly(title)&&!testFile(path))return 'This issue requests tests only. Regenerate a test-only change before approval.';
  const lines=diff.split('\n').slice(2);
  const added=lines.filter(l=>l.startsWith('+')).map(l=>l.slice(1)).join('\n');
  const removed=lines.filter(l=>l.startsWith('-')).map(l=>l.slice(1)).join('\n');
@@ -983,9 +1083,11 @@ async function aiEdit(files,text,modelKey){
  let feedback='';
  for(const retry of [false,true]){
   const plain=retry&&!feedback;
-  const selected=plain?files.slice(0,1):files;
+  const testTask=testsOnly(text);
+  const selected=plain&&!testTask?files.slice(0,1):files;
   const main=plain?11000:selected.length===1?23500:13000;
   const visible=selected.map((f,i)=>excerpt(f,text,i?Math.floor(10500/(selected.length-1)):main)).filter(Boolean);
+  if(testTask)check(visible[0]?.path===files[0].path&&(!files[0].newTest||visible.some(f=>!testFile(f.path))),'The test or implementation did not fit in the review window.',422);
   if(!visible.length&&!plain)continue;
   check(visible.length,'The selected line is too long. Choose a smaller source file.',422);
   const input={issue:text.slice(0,4500),files:visible.map(({path,numbered})=>({path,content:numbered}))};
@@ -993,6 +1095,8 @@ async function aiEdit(files,text,modelKey){
   let guidance='';
   if(linked&&visible[0].path.endsWith('.py'))guidance='For a CLI flag include a separate edit in the command handler using the option and a separate edit in the parser. Preserve original leading spaces on EVERY line. Avoid replacing a whole function. Insert near the existing output branch. Preserve the old default behavior and use only data keys defined in helper files. Keep the solution compact.';
   if(linked&&visible[0].path.endsWith('.html'))guidance='For a filter include the markup, filtering logic and event listener. Use the hidden property for conditional visibility without inline display:none. Check both enabled and disabled behavior.';
+  if(testTask)guidance='This request is for unit tests only. Only the FIRST path may change. Use the public implementation and adjacent tests as read-only references. Cover the requested edge cases with concrete assertions. Never change production behavior, mock the subject, or skip tests. '+
+   (files[0].newTest?'The first file is NEW. Replace its one empty line (start_line=1, end_line=1) with the complete new test file including imports. Use at most 80 lines.':'Keep all existing tests.');
   const format=linked?'Edit only the FIRST file. Other files are context only. Return JSON with path, edits (1-4 non-overlapping objects with start_line, end_line and replacement), and summary stating remaining tests. Use original line numbers even after earlier changes. Include all applicable wiring, handlers and UI or CLI options. Line numbers may have gaps. Never replace omitted lines. Maximum 80 removed plus added lines combined. Return empty edits if uncertain.':formats[Number(plain)];
   try{
    const result=await apiFetch('https://openrouter.ai/api/v1/chat/completions',{token:modelKey,method:'POST',ai:true,limit:180000,body:{
@@ -1000,8 +1104,8 @@ async function aiEdit(files,text,modelKey){
     ...(!plain?{response_format:linked?groupFormat:patchFormat,reasoning:{enabled:false}}:{}),
     messages:[{role:'system',content:[editPrompt,format,guidance,feedback].filter(Boolean).join(' ')},{role:'user',content:JSON.stringify(input)}]
    }});
-   const edit=readPatch(result,visible,plain);
-   const problem=draftProblem(edit);
+   const edit=readPatch(result,testTask?visible.slice(0,1):visible,plain);
+   const problem=testScopeProblem(text,edit.path,edit.diff)||draftProblem(edit);
    if(problem){
     feedback='Correct this issue with the previous draft. '+problem;
     throw new RetryModel(problem);
@@ -1017,12 +1121,12 @@ async function aiEdit(files,text,modelKey){
   }
  }
 }
-async function prepareProposal(env,u,x,mode,auto,reader=null){
+async function prepareProposal(env,u,x,mode,auto,reader=null,beforeAI=null){
  const k=ticket(x);
  const token=reader?.token||await open(env,'github:'+u.sid,u.credential);
- const checked=auto&&x.writeOnly?await inspectIssue(x,token):null;
+ const checked=auto&&x.writeOnly?await inspectIssue(x,token,u.account):null;
  if(checked)check(checked.repo.permissions?.push===true&&(reader.delegated||reader.installed.includes(checked.repo.full_name)),'Direct access changed.',409);
- const {files,repo,issue,base,sha,text,claimNotice}=await context({...x,mode,auto},token,checked);
+ const {files,repo,issue,base,sha,text,claimNotice}=await context({...x,mode,auto},token,checked,u.account);
  if(auto){
   // Do not draft unsolicited contributions without an invitation (unless it is the user's own repo).
   check(repo.owner?.id&&('gh:'+repo.owner.id===u.account||issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name))), 'No clear invitation to contribute.',422);
@@ -1030,10 +1134,13 @@ async function prepareProposal(env,u,x,mode,auto,reader=null){
  }
  let edit;
  if(mode==='basic')edit=auto?autoBasicEdit(files,text):basicEdit(files,text);
- else edit=await aiEdit(files,text,await open(env,'ai:'+u.sid,u.ai));
+ else{
+  if(beforeAI)await beforeAI();
+  edit=await aiEdit(files,text,await open(env,'ai:'+u.sid,u.ai));
+ }
  const notes=[];
  if(claimNotice)notes.push('Check the project’s issue claim instructions before submitting. No comment was posted.');
- if(files.some(f=>f.path!==edit.path&&/^tests?\//.test(f.path)&&text.includes(f.path)))
+ if(!testsOnly(text)&&files.some(f=>f.path!==edit.path&&/^tests?\//.test(f.path)&&text.includes(f.path)))
   notes.push('This draft changes one file only. The separate test file mentioned in the issue is unchanged.');
  if(notes.length)edit.summary=[...notes,edit.summary].join(' ');
  const id=random(),branch='patchharbor/issue-'+x.number+'-'+id.slice(0,9).toLowerCase();
@@ -1055,8 +1162,8 @@ async function autoScan(env,u,x){
  if(x.mode==='ai')check(x.aiConsent===true&&u.ai,'Connect OpenRouter and enable automatic AI processing first.',403);
  const ready=await stmt(env,"SELECT data FROM ph_fix WHERE account=? AND stage='review' AND created>? ORDER BY created DESC LIMIT 30",u.account,now()-86400).all();
  if(ready.results.filter(row=>!draftProblem(JSON.parse(row.data))).length>=5)return json({status:'queue-full',checked:0,created:0});
- const slot=Math.floor(now()/600);
- try{await quota(env,u,'auto-scan:'+slot,1)}catch(e){if(e instanceof Problem&&e.status===429)return json({status:'cooldown',checked:0,created:0});throw e;}
+ const started=now(),slot=Math.floor(started/600);
+ try{await quota(env,u,'auto-scan:'+slot,1)}catch(e){if(e instanceof Problem&&e.status===429)return json({status:'cooldown',checked:0,created:0,nextAt:(slot+1)*600});throw e;}
  await quota(env,u,'auto-scan',6);
  const only=x.writeOnly===true;
  const reader=await routeReader(env,u);
@@ -1093,47 +1200,65 @@ async function autoScan(env,u,x){
   try{
    const list=await query(filters+' repo:'+name);
    return list.filter(i=>i.repository_url?.toLowerCase()==='https://api.github.com/repos/'+name.toLowerCase());
-  }catch(e){if(e.status===401)throw e;return []}
+  }catch(e){if(e.status===401||e.status===429||only)throw e;return []}
  });
  if(!only){
   const invitation=slot%2?'help wanted':'good first issue';
   sources.push(()=>query(filters+' label:"'+invitation+'" '+term),
    ()=>query(filters+' label:"'+(invitation==='help wanted'?'good first issue':'help wanted')+'" '+(x.mode==='basic'?'typo in:title':terms[(slot+1)%terms.length])));
  }
+ const seen=new Set(),skips={rules:0,duplicate:0,mode:0,files:0,model:0};
  let checked=0,aiAttempted=false;
+ const report=(status,id)=>json({status,checked,seen:seen.size,skips,aiAttempted,created:id?1:0,id,scannedAt:started,nextAt:started+600});
+ // Prefer explicit file references and bounded fixes over broad feature
+ // requests. Preserve direct access and existing-fork priority across sources.
+ function score(i){
+  const s=(i.title+'\n'+(i.body||'')).slice(0,5000);
+  const path=/\b[\w./-]+\.(md|rst|txt|py|jsx?|tsx?|go|rs|java|css|html)\b/i.test(s);
+  return (path?6:0)+(/\b(typos?|spelling|replace)\b/i.test(s)?3:0)+
+   (/\b(?:expected|actual|reproduce|instead)\b/i.test(s)?2:0)-(s.length>4000?4:0);
+ }
  for(const source of sources){
-  if(checked>=3||aiAttempted)break;
-  for(const issue of await source()){
-  if(checked>=3||aiAttempted)break;
+  if(checked>=3)break;
+  const results=await source();
+  for(const issue of results.sort((a,b)=>score(b)-score(a))){
+  if(checked>=3)break;
   const repo=issue.repository_url?.match(/^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/)?.[1];
   if(!validRepo(repo)||!Number.isSafeInteger(issue.number)||issue.number<1||issue.pull_request||issue.state!=='open'||issue.locked||issue.assignees?.length)continue;
   const task={repo,number:issue.number},k=ticket(task);
+  if(seen.has(k))continue;
+  seen.add(k);
   const text=String(issue.title||'')+'\n'+String(issue.body||'');
   let mode='basic';
-  try{validateIssue(text)}catch{continue}
+  try{validateIssue(text)}catch{skips.rules++;continue}
   const namedDoc=/\.(md|rst|txt)\b|\breadme\b/i.test(text);
   let explicit=false;try{basicPair(text);explicit=true}catch{}
   if(!namedDoc||(!explicit&&!/\b(typos?|spelling|misspell(?:ed|ing)?)\b/i.test(text))){
-   if(x.mode!=='ai'||text.length<55||aiAttempted)continue;mode='ai';
+   if(x.mode!=='ai'||text.length<55||aiAttempted){skips.mode++;continue}
+   mode='ai';
   }
-  if(await stmt(env,'SELECT id FROM ph_fix WHERE account=? AND ticket=? LIMIT 1',u.account,k).first())continue;
+  if(await stmt(env,'SELECT id FROM ph_fix WHERE account=? AND ticket=? LIMIT 1',u.account,k).first()){skips.duplicate++;continue}
   const hour=Math.floor(now()/3600);
-  if(await stmt(env,'SELECT hits FROM ph_limit WHERE account=? AND action=? AND bucket>=? LIMIT 1',u.account,'auto-ticket:'+k,hour-1).first())continue;
+  if(await stmt(env,'SELECT hits FROM ph_limit WHERE account=? AND action=? AND bucket>=? LIMIT 1',u.account,'auto-ticket:'+k,hour-1).first()){skips.duplicate++;continue}
   // Atomic claim prevents duplicate work across tabs. Claims age out after the next hour.
-  try{await quota(env,u,'auto-ticket:'+k,1)}catch{continue}
+  try{await quota(env,u,'auto-ticket:'+k,1)}catch(e){if(e.status!==429)throw e;skips.duplicate++;continue}
   checked++;
   try{
-   if(mode==='ai'){aiAttempted=true;await quota(env,u,'auto-ai',6)}
-   const p=await prepareProposal(env,u,{...task,writeOnly:only},mode,true,reader);
-   return json({status:'ready',checked,created:1,id:p.id});
+   // A policy or file preflight rejection is not a model attempt.
+   // Keep looking within the existing three-candidate scan budget.
+   const p=await prepareProposal(env,u,{...task,writeOnly:only},mode,true,reader,async()=>{
+    await quota(env,u,'auto-ai',6);aiAttempted=true;
+   });
+   return report('ready',p.id);
   }catch(e){
-   if(!(e instanceof Problem)||e.status===401||e.status===429||e.status>=500)throw e;
-   // A rejected, stale, or unsupported candidate is not a solved issue.
+   if(!(e instanceof Problem)||[401,403,429].includes(e.status)||e.status>=500)throw e;
+   if(mode==='ai'&&aiAttempted)skips.model++;
+   else if(/restriction|claim|assignment|sensitive|invitation|workflow/i.test(e.message))skips.rules++;
+   else skips.files++;
   }
-  if(aiAttempted)break;
  }
  }
- return json({status:'no-match',checked,created:0});
+ return report('no-match');
 }
 
 function verifyFork(head,viewer,repo,target){
@@ -1187,13 +1312,15 @@ async function submit(env,u,x){
  }
  check('gh:'+viewer.id===u.account&&viewer.login===u.login,'Reconnect GitHub.',403);
  // Refresh the exact file and scan root and nested contribution policies again.
- const checked=await inspectIssue(p,token);
+ const checked=await inspectIssue(p,token,u.account);
  const {repo,base,sha,issue,root}=checked;
+ const scopeError=testScopeProblem(checked.text,p.path,p.diff);
+ check(!scopeError,scopeError,409);
  if(p.auto&&'gh:'+repo.owner.id!==u.account)check(issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name)),'The invitation to contribute changed.',409);
  check(repo.id===p.repoId&&base===p.base&&p.sha===sha&&issue.updated_at===p.issueUpdated,'Issue or default branch changed. Generate a fresh fix.',409);
  const {files}=await context({repo:p.repo,number:p.number,path:p.path,mode:p.mode,submission:true},token,checked);
  const file=files.find(f=>f.path===p.path);
- check(file&&file.sha===p.blob,'File changed. Generate a fresh fix.',409);
+ check(file&&file.sha===p.blob&&Boolean(file.newTest)===Boolean(p.newTest),'File changed. Generate a fresh fix.',409);
  const direct=repo.permissions?.push===true;
  check(direct||repo.permissions?.push===false&&repo.owner.id!==viewer.id,'Cannot verify repository access. Refresh and review again.',409);
  const target=direct?repo.full_name:u.login+'/'+repo.name;
@@ -1232,7 +1359,7 @@ async function submit(env,u,x){
     check(activeRepo(current)&&current.id===repo.id&&current.full_name===target&&current.permissions?.push===true,'Direct write access changed. Refresh and review again.',409);
    }
    if(cross){
-    const fresh=await inspectIssue(p,token);
+    const fresh=await inspectIssue(p,token,u.account);
     check(fresh.repo.id===p.repoId&&fresh.base===base&&fresh.sha===sha&&fresh.issue.updated_at===p.issueUpdated,
       'The issue or branch changed while preparing your fork. Generate a new fix.',409);
    }
@@ -1242,7 +1369,7 @@ async function submit(env,u,x){
    check(validSha(tree.sha),'Could not create tree.');
    const next=await write('/git/commits',{message:p.title,tree:tree.sha,parents:[sha]});
    check(validSha(next.sha),'Could not create commit.');
-   const live=await inspectIssue(p,token);
+   const live=await inspectIssue(p,token,u.account);
    check(live.repo.id===p.repoId&&live.base===base&&live.sha===sha&&live.issue.updated_at===p.issueUpdated,'Issue or base revision changed.');
    if(!cross)check(live.repo.permissions?.push===true,'Direct write access changed. No branch was published.',409);
    if(cross){
