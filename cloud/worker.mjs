@@ -813,7 +813,35 @@ function focusLine(path,content,text){
 }
 // An issue can name a control and its handler, or a command and its parser.
 // Use separate windows so the intervening file isn't sent or editable.
+function sourceLocations(path,text){
+ const index=text.indexOf(path+':');
+ if(index<0)return [];
+ const locations=text.slice(index+path.length+1).match(/^\d{1,6}(?:-\d{1,6})?(?:,[ \t]*\d{1,6}(?:-\d{1,6})?){0,3}(?![\d:])/);
+ if(!locations)return [];
+ return locations[0].split(',').map(p=>{
+  const [lo,hi=lo]=p.split('-').map(Number);
+  return {lo,hi};
+ }).filter(r=>r.lo>=1&&r.hi>=r.lo);
+}
+function incompleteLocations(text,path,diff){
+ const locations=sourceLocations(path,text);
+ if(locations.length<2||!/\b(?:acceptance criteria|required changes)\b/i.test(text))return '';
+ const edited=[];
+ let line=0;
+ for(const row of diff.split('\n').slice(2)){
+  const header=row.match(/^@@ -(\d+)/);
+  if(header){line=Number(header[1]);continue}
+  if(row.startsWith('-')||row.startsWith('+'))edited.push(line);
+  if(!row.startsWith('+'))line++;
+ }
+ const missed=locations.filter(({lo,hi})=>!edited.some(n=>n>=lo&&n<=hi+1));
+ return missed.length?'This draft misses a requested location near line '+missed[0].lo+'. Include all required edits in the same file.':'';
+}
 function focusAreas(path,content,text,lines){
+ // A single issue can specify several disjoint locations in one file.
+ // Keep the original line numbers even when only some context fits.
+ const starts=sourceLocations(path,text).map(r=>r.lo-1);
+ if(starts.length&&starts.every(n=>n<lines.length))return [...new Set(starts)];
  const main=focusLine(path,content,text),hits=[];
  const commands=new Set([...text.matchAll(/\x60([\w-]+)\x60/g)].map(m=>m[1]));
  const ids=new Set([...text.matchAll(/#([a-zA-Z][\w-]*)/g)].map(m=>m[1]));
@@ -888,8 +916,12 @@ function basicPair(text){
  function add(before,after){
   if(before!==after)pairs.set(before+'\u0000'+after,{before,after});
  }
- const re=new RegExp('(?:\\breplace\\s+|\\bchange\\s+|\\bcorrect\\s+|\\bfix\\s+)'+quoted+'\\s+(?:with|to|->|→)\\s*'+quoted,'gi');
+ const re=new RegExp('\\b(?:replace|change|correct|fix)\\s+(?:from\\s+)?'+quoted+'\\s+(?:with|to|->|→)\\s*'+quoted,'gi');
  for(const m of text.matchAll(re))add(m[1],m[2]);
+ if(/\b(?:typos?|misspell(?:ed|ing)?|spelling)\b/i.test(text)){
+  const arrow=new RegExp(quoted+'[ \\t]*(?:->|→|should (?:read|be))[ \\t]*'+quoted,'gi');
+  for(const m of text.matchAll(arrow))add(m[1],m[2]);
+ }
  if(!pairs.size&&/\b(typo|misspell(?:ed|ing)?|spelling)\b/i.test(text)){
   for(const m of text.matchAll(new RegExp(quoted,'g'))){
    const old=m[1],word=old.toLowerCase();
@@ -1225,11 +1257,11 @@ async function aiEdit(files,text,modelKey){
   const boundary=!testTask&&extensionCheck(visible[0],text);
   let guidance='';
   if(boundary)guidance='Use the existing case-insensitive '+boundary.flag+' boolean in the ternary on line '+boundary.line+' of the FIRST file. Replace only this line, preserving indentation, punctuation and both result values. No new declarations.';
-  if(linked&&visible[0].path.endsWith('.py'))guidance='For a CLI flag include a separate edit in the command handler using the option and a separate edit in the parser. Preserve original leading spaces on EVERY line. Avoid replacing a whole function. Insert near the existing output branch. Preserve the old default behavior and use only data keys defined in helper files. Keep the solution compact.';
-  if(linked&&visible[0].path.endsWith('.html'))guidance='For a filter include the markup, filtering logic and event listener. Use the hidden property for conditional visibility without inline display:none. Check both enabled and disabled behavior.';
+  if(linked&&visible[0].path.endsWith('.py')&&/add_parser\(/.test(visible[0].numbered))guidance='For a CLI flag include a separate edit in the command handler using the option and a separate edit in the parser. Preserve original leading spaces on EVERY line. Avoid replacing a whole function. Insert near the existing output branch. Preserve the old default behavior and use only data keys defined in helper files. Keep the solution compact.';
+  if(linked&&visible[0].path.endsWith('.html')&&/filter|checkbox/i.test(text))guidance='For a filter include the markup, filtering logic and event listener. Use the hidden property for conditional visibility without inline display:none. Check both enabled and disabled behavior.';
   if(testTask)guidance='This request is for unit tests only. Only the FIRST path may change. Use the public implementation and adjacent tests as read-only references. Cover the requested edge cases with concrete assertions. Never change production behavior, mock the subject, or skip tests. '+
    (files[0].newTest?'The first file is NEW. Replace its one empty line (start_line=1, end_line=1) with the complete new test file including imports. Use at most 80 lines.':'Keep all existing tests.');
-  const format=linked?'Edit only the FIRST file. Other files are context only. Return JSON with path, edits (1-4 non-overlapping objects with start_line, end_line and replacement), and summary stating remaining tests. Use original line numbers even after earlier changes. Include all applicable wiring, handlers and UI or CLI options. Line numbers may have gaps. Never replace omitted lines. Maximum 80 removed plus added lines combined. Return empty edits if uncertain.':formats[Number(plain)];
+  const format=linked?'Edit only the FIRST file. Other files are context only. Return JSON with path, edits (1-4 non-overlapping objects with start_line, end_line and replacement), and summary stating remaining tests. Use original line numbers even after earlier changes. Address every requested behavior, with separate small edits for distant lines. Line numbers may have gaps. Never replace omitted lines. Maximum 80 removed plus added lines combined. Return empty edits if uncertain.':formats[Number(plain)];
   try{
    const result=await apiFetch('https://openrouter.ai/api/v1/chat/completions',{token:modelKey,method:'POST',ai:true,limit:180000,body:{
     model:'openrouter/free',max_tokens:3500,temperature:0.1,
@@ -1237,7 +1269,7 @@ async function aiEdit(files,text,modelKey){
     messages:[{role:'system',content:[editPrompt,format,guidance,feedback].filter(Boolean).join(' ')},{role:'user',content:JSON.stringify(input)}]
    }});
    const edit=readPatch(result,testTask?visible.slice(0,1):visible,plain);
-   const problem=testScopeProblem(text,edit.path,edit.diff)||draftProblem(edit)||
+   const problem=testScopeProblem(text,edit.path,edit.diff)||draftProblem(edit)||incompleteLocations(text,edit.path,edit.diff)||
     (boundary&&(edit.path!==visible[0].path||edit.content!==boundary.expected)?'Reuse the existing normalized extension check at the specified line. Leave all other lines untouched.':'');
    if(problem){
     feedback='Correct this issue with the previous draft. '+problem;
@@ -1263,6 +1295,7 @@ async function prepareProposal(env,u,x,mode,auto,reader=null,beforeAI=null){
  if(auto){
   // Do not draft unsolicited contributions without an invitation (unless it is the user's own repo).
   check(repo.owner?.id&&('gh:'+repo.owner.id===u.account||issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name))), 'No clear invitation to contribute.',422);
+  check(!manualFirst(text),'Project restrictions require manual work first.',422);
   const rank=fileRanker(text);
   check(mode==='basic'||files.some(f=>rank(f.path)>=12),'No relevant source file could be identified.',422);
  }
@@ -1294,6 +1327,27 @@ async function prepareProposal(env,u,x,mode,auto,reader=null,beforeAI=null){
  return {...proposal,id,stage:'review',created:now()};
 }
 
+// Instructions for contributors often link to a guide. That link alone
+// doesn't make the guide the target of the issue.
+function autoCandidate(issue){
+ const text=String(issue.title||'')+'\n'+String(issue.body||'');
+ const s=text.slice(0,5000).replace(/https?:\/\/\S+/gi,' ').replace(/\b(?:CONTRIBUTING|SECURITY|AGENTS|CODE_OF_CONDUCT)\.md\b/gi,' ');
+ const paths=new Set(s.match(/\b[\w.-]{1,100}\.(?:md|rst|txt|py|jsx?|tsx?|go|rs|java|css|html)\b/gi)||[]);
+ const namedDoc=/\.(md|rst|txt)\b|\breadme\b/i.test(s);
+ const typo=/\b(?:typos?|spelling|misspell(?:ed|ing)?)\b/i.test(s);
+ let explicit=false;
+ if(namedDoc)try{basicPair(text);explicit=true}catch{}
+ const basic=namedDoc&&(explicit||typo);
+ const score=(paths.size===1&&s.length<=2000?10:paths.size?6:0)+
+  (explicit?10:basic?3:0)+(/\b(?:expected|actual|reproduce|instead)\b/i.test(s)?2:0)+
+  (/\b(?:bug|regression|crash|incorrect|wrong)\b/i.test(issue.title)?2:0)-
+  (s.length>4000?4:0)-(paths.size>3?5:0);
+ return {issue,text,basic,score};
+}
+function manualFirst(text){
+ const s=text.replace(/[\x60*]/g,'').replace(/\s+/g,' ');
+ return /\b(?:post|share|submit) (?:a |your )?(?:short |brief )?plan\b.{0,45}\b(?:first|before)\b|\bcomment (?:here )?(?:with your (?:language|plan)|to (?:ask for|claim) (?:the|this) issue)|\b(?:manual testing|testing only)\s*:|\b(?:timings|measurements) from before and after (?:are |must be )?included\b|\bby hand, before the code\b|\bpost (?:that|it) in a comment.{0,35}\bthen\b/i.test(s);
+}
 // Auto mode only reads public GitHub data and generates proposals. It never calls submit.
 // Rate limits and attempted-ticket records live in the existing quota table.
 async function autoScan(env,u,x){
@@ -1357,11 +1411,19 @@ async function autoScan(env,u,x){
   // Prefer work that fits one small edit. Keep the rotating general
   // search, and reserve a documentation search even if AI was tried last.
   const focus=['"one line" in:body','"single file" in:body','"off-by-one" in:body','"one file" in:body'];
-  let triedTypos=false;
-  const typos=label=>{triedTypos=true;return query(filters+' label:"'+label+'" typo in:title')};
-  sources.push(()=>x.mode==='ai'&&!aiAttempted?query(filters+' label:"'+invitation+'" '+focus[slot%focus.length]):query(filters+' label:"'+invitation+'" '+term),
-   ()=>x.mode==='basic'||aiAttempted?typos(other):query(filters+' label:"'+other+'" '+term),
-   ()=>x.mode==='ai'&&!triedTypos?typos(invitation):[]);
+  const publicIssues=(label,keywords)=>query(filters+' label:"'+label+'" '+keywords);
+  // Rank two small public result sets together. Three poor candidates
+  // from one search shouldn't exhaust the whole scan. When a direct
+  // project used the model, look only for rules-based matches here.
+  let searchedTypos=false;
+  sources.push(async()=>{
+   const docsOnly=x.mode==='basic'||aiAttempted;
+   const primary=docsOnly?(x.mode==='basic'?term:'README.md typo'):focus[slot%focus.length];
+   const first=await publicIssues(invitation,primary);
+   const second=await publicIssues(other,docsOnly?'typo in:title':term==='typo in:title'?'bug in:title':term);
+   searchedTypos=docsOnly;
+   return first.concat(second);
+  },()=>!searchedTypos?publicIssues(invitation,'typo in:title README.md'):[]);
  }
  const seen=new Set(),skips={rules:0,duplicate:0,mode:0,files:0,model:0};
  let checked=0,aiAttempted=false;
@@ -1379,29 +1441,20 @@ async function autoScan(env,u,x){
  }
  // Prefer explicit file references and bounded fixes over broad feature
  // requests. Preserve direct access and existing-fork priority across sources.
- function score(i){
-  const s=(i.title+'\n'+(i.body||'')).slice(0,5000);
-  const paths=new Set(s.match(/\b[\w.-]{1,100}\.(?:md|rst|txt|py|jsx?|tsx?|go|rs|java|css|html)\b/gi)||[]);
-  const simple=paths.size===1&&s.length<=2000;
-  return (simple?10:paths.size?6:0)+(/\b(typos?|spelling|replace)\b/i.test(s)?3:0)+
-   (/\b(?:expected|actual|reproduce|instead)\b/i.test(s)?2:0)-(s.length>4000?4:0);
- }
  for(const source of sources){
   if(checked>=3)break;
   const results=await source();
-  for(const issue of results.sort((a,b)=>score(b)-score(a))){
+  for(const {issue,text,basic} of results.map(autoCandidate).sort((a,b)=>b.score-a.score)){
   if(checked>=3)break;
   const repo=issue.repository_url?.match(/^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/)?.[1];
   if(!validRepo(repo)||!Number.isSafeInteger(issue.number)||issue.number<1||issue.pull_request||issue.state!=='open'||issue.locked||issue.assignees?.length)continue;
   const task={repo,number:issue.number},k=ticket(task);
   if(seen.has(k))continue;
   seen.add(k);
-  const text=String(issue.title||'')+'\n'+String(issue.body||'');
   let mode='basic';
   try{validateIssue(text);checkScope(text,false)}catch{skips.rules++;continue}
-  const namedDoc=/\.(md|rst|txt)\b|\breadme\b/i.test(text);
-  let explicit=false;try{basicPair(text);explicit=true}catch{}
-  if(!namedDoc||(!explicit&&!/\b(typos?|spelling|misspell(?:ed|ing)?)\b/i.test(text))){
+  if(manualFirst(text)){skips.rules++;continue}
+  if(!basic){
    if(x.mode!=='ai'||text.length<55||aiAttempted){skips.mode++;continue}
    mode='ai';
   }
@@ -1490,7 +1543,7 @@ async function submit(env,u,x){
  // Refresh the exact file and scan root and nested contribution policies again.
  const checked=await inspectIssue(p,token,u.account);
  const {repo,base,sha,issue,root}=checked;
- const scopeError=testScopeProblem(checked.text,p.path,p.diff);
+ const scopeError=testScopeProblem(checked.text,p.path,p.diff)||incompleteLocations(checked.text,p.path,p.diff);
  check(!scopeError,scopeError,409);
  if(p.auto&&'gh:'+repo.owner.id!==u.account)check(issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name)),'The invitation to contribute changed.',409);
  check(repo.id===p.repoId&&base===p.base&&p.sha===sha&&issue.updated_at===p.issueUpdated,'Issue or default branch changed. Generate a fresh fix.',409);

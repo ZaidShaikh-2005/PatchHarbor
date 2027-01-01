@@ -194,7 +194,8 @@ test('live access revoked after review prevents writes before the first Git obje
 });
 
 test('Basic Free prepares an exact documentation diff without OpenRouter and isolates proposals',async()=>{
- const methods=['Replace "Wlcome" with "Welcome" in README.md','Correct typo "Wlcome" in README.md'];
+ const methods=['Replace "Wlcome" with "Welcome" in README.md','Correct typo "Wlcome" in README.md',
+  'README.md spelling: "Wlcome" → "Welcome"','In README.md change from "Wlcome" to "Welcome"'];
  const count=modelCalls,original=posts.length;
  nextUser=owner;await connect('basic','github','authorized');
  const u=(await get('basic','/api/me')).user;assert.equal(u.ai,false);
@@ -207,6 +208,7 @@ test('Basic Free prepares an exact documentation diff without OpenRouter and iso
   assert(fix.body.includes('Rules-based documentation correction'));
   assert(fix.created>0);assert.equal((await visit('bob','/api/fix/'+fix.id)).status,404);
   assert.equal((await visit('basic','/api/submit',{...input,account:u.account,id:fix.id,approval:fix.approval,confirm:false,target:repo.full_name})).status,403);
+  if(body!==methods[0])assert.equal((await visit('basic','/api/discard',{account:u.account,id:fix.id})).status,200);
  }
  assert.equal(modelCalls,count);assert.equal(posts.length,original);
  const rows=(await get('basic','/api/dashboard')).fixes;assert(rows.some(f=>f.mode==='basic'));
@@ -220,6 +222,7 @@ test('Basic Free declines uncertain, duplicate, code, markup, forbidden and stal
  const send=(extra={})=>visit('basic-reject','/api/generate',{...input,mode:'basic',account:u.account,...extra});
  issue.body='Improve the documentation in README.md';assert.equal((await send()).status,422);
  issue.body='Replace "Wlcome" with "Welcome" in README.md. Replace "Hello" with "Hi".';assert.equal((await send()).status,422);
+ issue.body='Typos in README.md: "Wlcome" → "Welcome", "guie" → "guide"';assert.equal((await send()).status,422);
  issue.body='Replace "Wlcome" with "Welcome" in README.md';
  doc='Wlcome Wlcome\n';assert.equal((await send()).status,422);
  doc='[Wlcome](https://example.invalid)\n';assert.equal((await send()).status,422);
@@ -257,6 +260,32 @@ test('Autopilot discovers an invited issue, builds a free proposal, and never wr
  d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
  assert.equal((await (await send()).json()).status,'no-match');
  assert.equal(posts.length,writes);assert.equal(modelCalls,models);
+});
+test('Autopilot ranks both searches before spending its three checks and skips plan-first issues',async()=>{
+ const prior=globalThis.fetch,writes=posts.length,models=modelCalls;
+ const candidate=(number,body)=>({...issue,number,body,repository_url:gh+base,title:'Fix typo in README.md'});
+ const plan=candidate(811,'Replace "Wlcome" with "Welcome" in README.md. Post a short plan here first.');
+ const clear=candidate(812,'README.md: "Wlcome" should read "Welcome"');
+ const weak=[813,814,815].map(n=>candidate(n,'Look over the entire guide for spelling mistakes.'));
+ const calls=[];let publicQueries=0;
+ globalThis.fetch=async(url,opts)=>{
+  const u=new URL(url);
+  if(u.pathname==='/search/issues'){
+   if(u.searchParams.get('q').includes(' repo:'))return Response.json({items:[]});
+   return Response.json({items:++publicQueries===1?[plan,...weak]:[clear]});
+  }
+  if(u.pathname.startsWith(base+'/issues/')){calls.push(u.pathname);return Response.json(clear)}
+  return prior(url,opts);
+ };
+ try{
+  d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+  const r=await (await visit('bob','/api/autoscan',{account:bob.account,mode:'basic'})).json();
+  assert.equal(r.status,'ready',r.error);assert.equal(r.checked,1);assert.equal(r.skips.rules,1);
+  assert.equal(publicQueries,2);assert.deepEqual(calls,[base+'/issues/812']);
+  assert.equal((await get('bob','/api/fix/'+r.id)).content,'Welcome\n');
+  assert.equal(posts.length,writes);assert.equal(modelCalls,models);
+  assert.equal((await visit('bob','/api/discard',{account:bob.account,id:r.id})).status,200);
+ }finally{globalThis.fetch=prior}
 });
 test('Autopilot advanced mode requires consent, uses free AI for a relevant issue and still queues only',async()=>{
  await connect('bob','ai','model');bob=(await get('bob','/api/me')).user;
@@ -870,6 +899,26 @@ test('Distinguish UI status labels from actual repository rules before sending p
     assert.equal(result.stage,'review',result.error);assert.equal(requests.length,1);
     assert(sent()[0].content.includes(lines[0]));assert(sent()[0].content.includes(lines[1]));
     assert.doesNotMatch(result.summary,/tests passed|added regression/i);assert.match(result.summary,/did not run tests/);
+   }finally{delete files[path];Object.assign(task,old)}
+  });
+  await t.test('multiple explicit file:line ranges use linked edits in the same file',async()=>{
+   const old={...task},path='src/timeline.ts';
+   try{
+    task.title='Show the correct timezone and default lane';
+    task.body='Locations: src/timeline.ts:11-12, 1801-1802. Acceptance criteria: Add UTC and start the default lane at one.';
+    const lines=Array(1840).fill('// placeholder for unrelated lines');
+    lines[10]='const suffix = "";';lines[1800]='let lane = 0;';
+    files[path]=lines.join('\n');
+    const partial=await run({path,start_line:11,end_line:11,replacement:'const suffix = " UTC";',summary:'Add UTC.'});
+    assert.match(partial.error,/misses a requested location near line 1801/);assert.equal(requests.length,2);
+    const result=await run({path,edits:[
+     {start_line:11,end_line:11,replacement:'const suffix = " UTC";'},
+     {start_line:1801,end_line:1801,replacement:'let lane = 1;'}
+    ],summary:'Display the timezone and correct the initial lane.'});
+    assert.equal(result.stage,'review',result.error);
+    assert.equal(requests[0].response_format.json_schema.name,'linked_edits');
+    assert(sent()[0].content.includes('11|'+lines[10]));assert(sent()[0].content.includes('1801|'+lines[1800]));
+    assert(result.diff.includes('+let lane = 1;'));assert(result.diff.includes('+const suffix = " UTC";'));
    }finally{delete files[path];Object.assign(task,old)}
   });
   await t.test('do not edit a loosely related helper when explicit implementation paths are too large',async()=>{
