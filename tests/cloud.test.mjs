@@ -6,6 +6,7 @@ import test from 'node:test';
 const d=new DatabaseSync(':memory:');
 d.exec(readFileSync(new URL('../drizzle/0000_patchharbor.sql',import.meta.url),'utf8'));
 d.exec(readFileSync(new URL('../drizzle/0001_public_grants.sql',import.meta.url),'utf8'));
+d.exec(readFileSync(new URL('../drizzle/0002_autopilot_report.sql',import.meta.url),'utf8'));
 const site='https://unit.invalid';
 const env={PH_VAULT:'ef'.repeat(32),PH_OWNER_ID:'17',PH_ORIGIN:site,DB:{prepare:sql=>({bind:(...args)=>{
  const p=d.prepare(sql);
@@ -297,9 +298,43 @@ test('Autopilot keeps looking after a blocked file and reports real work separat
   assert.equal(r.checked,2);assert.equal(r.seen,2);assert.equal(r.skips.rules,1);
   assert.equal(r.nextAt-r.scannedAt,600);assert.equal(r.aiAttempted,true);
   const wait=await scan();assert.equal(wait.status,'cooldown');assert(!wait.scannedAt);assert(wait.nextAt>r.scannedAt);
+  assert.equal(wait.last.scannedAt,r.scannedAt);assert.equal(wait.last.checked,2);assert(!wait.last.id);
+  assert.match(wait.error,/No new scan.*2 issues found, 2 checked, 1 queued/);
+  const other=await get('basic','/api/me');
+  const hour=Math.floor(Date.now()/3600000),slot=Math.floor(Date.now()/600000);
+  d.prepare("INSERT INTO ph_limit(account,bucket,action,hits) VALUES('gh:17',?,?,1)").run(hour,'auto-scan:'+slot);
+  const limited=await visit('basic','/api/autoscan',{account:other.user.account,mode:'basic'});
+  assert.equal(limited.status,429);assert(Number(limited.headers.get('retry-after'))>0);
+  assert.equal((await limited.json()).last,null);
   assert.equal(posts.length,writes);assert.equal(modelCalls,models+1);
   assert.equal((await visit('bob','/api/discard',{account:bob.account,id:r.id})).status,200);
  }finally{Object.assign(issue,original);globalThis.fetch=prior}
+});
+test('an abstaining model still allows a rules-based proposal without a second AI issue',async()=>{
+ const prior=globalThis.fetch,writes=posts.length;
+ const first={...issue,number:153,repository_url:gh+base,title:'Improve README.md',body:'Rewrite the first heading in README.md to help new contributors understand this project.'};
+ const second={...first,number:154,title:'Fix typo in README.md',body:'Replace "Wlcome" with "Welcome" in README.md'};
+ let prompts=0,fallback=false;
+ globalThis.fetch=async(url,opts)=>{
+  const u=new URL(url);
+  if(u.pathname==='/search/issues'){
+   fallback=prompts>0&&u.searchParams.get('q').includes('typo in:title');
+   return Response.json({items:fallback?[second]:[first]});
+  }
+  if(u.pathname===base+'/issues/153')return Response.json(first);
+  if(u.pathname===base+'/issues/154')return Response.json(second);
+  if(u.pathname==='/api/v1/chat/completions'){prompts++;return Response.json({choices:[{message:{content:'NO_PATCH'}}]})}
+  return prior(url,opts);
+ };
+ try{
+  d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+  const res=await visit('bob','/api/autoscan',{account:bob.account,mode:'ai',aiConsent:true});
+  const r=await res.json();
+  assert.equal(r.status,'ready',r.error);assert.equal(r.skips.model,1);assert.equal(r.checked,2);
+  assert.equal((await get('bob','/api/fix/'+r.id)).mode,'basic');
+  assert.equal(prompts,1);assert(fallback);assert.equal(posts.length,writes);
+  assert.equal((await visit('bob','/api/discard',{account:bob.account,id:r.id})).status,200);
+ }finally{globalThis.fetch=prior}
 });
 test('Autopilot can infer one known typo in a named README without a quoted replacement',async()=>{
  issue.number=19;issue.title='Fix typo in README';issue.body='Please correct the typo in the readme.';

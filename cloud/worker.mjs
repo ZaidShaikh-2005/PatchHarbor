@@ -1163,7 +1163,14 @@ async function autoScan(env,u,x){
  const ready=await stmt(env,"SELECT data FROM ph_fix WHERE account=? AND stage='review' AND created>? ORDER BY created DESC LIMIT 30",u.account,now()-86400).all();
  if(ready.results.filter(row=>!draftProblem(JSON.parse(row.data))).length>=5)return json({status:'queue-full',checked:0,created:0});
  const started=now(),slot=Math.floor(started/600);
- try{await quota(env,u,'auto-scan:'+slot,1)}catch(e){if(e instanceof Problem&&e.status===429)return json({status:'cooldown',checked:0,created:0,nextAt:(slot+1)*600});throw e;}
+ try{await quota(env,u,'auto-scan:'+slot,1)}catch(e){
+  if(!(e instanceof Problem&&e.status===429))throw e;
+  const nextAt=(slot+1)*600,wait=Math.max(1,nextAt-now());
+  const row=await stmt(env,'SELECT summary FROM ph_scan_report WHERE account=? AND started>=?',u.account,slot*600).first();
+  const last=row?JSON.parse(row.summary):null;
+  const error='No new scan. Search available in '+Math.ceil(wait/60)+' min. '+(last?scanSummary(last):'No completed report for this interval yet.');
+  return Response.json({status:'cooldown',checked:0,created:0,nextAt,last,error},{status:429,headers:{'Retry-After':String(wait)}});
+ }
  await quota(env,u,'auto-scan',6);
  const only=x.writeOnly===true;
  const reader=await routeReader(env,u);
@@ -1205,11 +1212,22 @@ async function autoScan(env,u,x){
  if(!only){
   const invitation=slot%2?'help wanted':'good first issue';
   sources.push(()=>query(filters+' label:"'+invitation+'" '+term),
-   ()=>query(filters+' label:"'+(invitation==='help wanted'?'good first issue':'help wanted')+'" '+(x.mode==='basic'?'typo in:title':terms[(slot+1)%terms.length])));
+   ()=>query(filters+' label:"'+(invitation==='help wanted'?'good first issue':'help wanted')+'" '+(x.mode==='basic'||aiAttempted?'typo in:title':terms[(slot+1)%terms.length])));
  }
  const seen=new Set(),skips={rules:0,duplicate:0,mode:0,files:0,model:0};
  let checked=0,aiAttempted=false;
- const report=(status,id)=>json({status,checked,seen:seen.size,skips,aiAttempted,created:id?1:0,id,scannedAt:started,nextAt:started+600});
+ async function report(status,id){
+  const result={status,checked,seen:seen.size,skips,aiAttempted,created:id?1:0,scannedAt:started,nextAt:started+600};
+  // Do not record an issue, model response, or proposal identifier. A late
+  // request must never replace a newer report or lose an already saved fix.
+  try{
+   await stmt(env,'INSERT INTO ph_scan_report(account,started,summary) VALUES(?,?,?) ON CONFLICT(account) DO UPDATE SET started=excluded.started,summary=excluded.summary WHERE excluded.started>=ph_scan_report.started',
+    u.account,started,JSON.stringify(result)).run();
+  }catch{console.warn('scan-report: unavailable')}
+  if(status==='no-match'&&checked>0)
+   return Response.json({...result,error:scanSummary(result)},{status:422});
+  return json({...result,id});
+ }
  // Prefer explicit file references and bounded fixes over broad feature
  // requests. Preserve direct access and existing-fork priority across sources.
  function score(i){
@@ -1259,6 +1277,12 @@ async function autoScan(env,u,x){
  }
  }
  return report('no-match');
+}
+
+function scanSummary({seen,checked,created,skips}){
+ const reasons={rules:'project rules or eligibility',duplicate:'already checked',mode:'mode, limit or insufficient detail',files:'no matching edit',model:'AI draft rejected'};
+ const details=Object.entries(reasons).filter(([k])=>skips[k]).map(([k,label])=>skips[k]+' '+label);
+ return seen+' issues found, '+checked+' checked, '+created+' queued.'+(details.length?' Skipped — '+details.join(' · '):'');
 }
 
 function verifyFork(head,viewer,repo,target){

@@ -6,6 +6,7 @@ async function cloud(path,payload){
   headers:payload?{'Content-Type':'application/json','X-PatchHarbor':'1'}:{},
   body:payload?JSON.stringify({...payload,account:account?.account}):undefined,signal:AbortSignal.timeout(['generate','autoscan'].includes(path)?160000:path==='submit'?145000:path==='dashboard'||path.startsWith('fix/')?45000:12000)});
  const j=await r.json();
+ if(path==='autoscan'&&((r.status===429&&j.status==='cooldown')||(r.status===422&&j.status==='no-match')))return j;
  if(!r.ok)throw Error(j.error||'Request failed');
  return j;
 }
@@ -224,8 +225,9 @@ async function runAutopilot(force=false){
   if(account?.account!==key)return;
   autoState=r.status;
   if(Number.isSafeInteger(r.nextAt))autoNext=r.nextAt*1000;
-  if(['ready','no-match'].includes(r.status)&&r.scannedAt){
-   const {scannedAt,seen,checked,created,skips}=r;
+  const report=r.status==='cooldown'?r.last:r;
+  if(['ready','no-match'].includes(report?.status)&&report.scannedAt){
+   const {scannedAt,seen,checked,created,skips}=report;
    setPreference('last-scan',JSON.stringify({scannedAt,seen,checked,created,skips}));
   }
   await reloadBoard();
