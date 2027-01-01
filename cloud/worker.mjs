@@ -65,10 +65,16 @@ async function apiFetch(url,{token,method='GET',body,allowMissing=false,ai=false
   if(r.status===403||r.status===404)throw new Problem('Check GitHub app access, repository permissions and API limits.',403);
   throw new Problem('GitHub returned HTTP '+r.status+'. Check the issue and branch on GitHub.',409);
  }
- const data=await bounded(r,limit);
- try{return JSON.parse(data)}catch(e){
-  if(ai&&body?.model)throw new RetryModel('OpenRouter sent an incomplete response. No changes were made.',502);
-  throw e;
+ // Headers may arrive immediately while the provider is still generating.
+ // The same abort signal can fire later, in reader.read().
+ try{return JSON.parse(await bounded(r,limit))}catch(e){
+  if(e instanceof Problem)throw e;
+  if(ai&&body?.model){
+   const timedOut=e?.name==='TimeoutError'||e?.name==='AbortError';
+   console.warn(timedOut?'model-body: timeout':'model-body: incomplete');
+   throw new RetryModel(timedOut?'OpenRouter timed out while sending the free AI response. No draft was saved. Try a smaller issue or retry later.':'OpenRouter sent an incomplete response. No draft was saved. Try again later.',502);
+  }
+  throw new Problem((ai?'OpenRouter':'GitHub')+' sent an incomplete response. Check the current state before retrying.',502);
  }
 }
 function git(path,token,opts={}){return apiFetch('https://api.github.com'+path,{...opts,token})}
@@ -565,6 +571,24 @@ function validateIssue(text){
  check(!(ciTask&&workflow.test(text)||editsWorkflow),'This issue targets a GitHub Actions workflow. PatchHarbor cannot edit CI workflows. Choose a source code or documentation issue.',422);
  validateText(text,'the issue description');
 }
+function requiresAssignment(text){
+ const prose=text.replace(/[\x60*]/g,'').replace(/\s+/g,' ');
+ return /\/take\b/i.test(prose)&&(
+  /\b(?:wait (?:until|for)|only once|before (?:you )?(?:open|start)).{0,55}assign/i.test(prose)||
+  /\b(?:write|comment|post|type)\s+\/take\b.{0,65}\b(?:to (?:get|claim|take) (?:this|the|an) (?:issue|task)|assigned to you)\b/i.test(prose)
+ );
+}
+const claimFirst='This project requires assignment first. Check for linked PRs, then comment /take on GitHub and wait until assigned to you. Reopen the issue here afterwards. Nothing was posted.';
+// Run on search results to preserve the scan budget, and independently
+// on the fresh issue before generation and before an approved submission.
+function checkScope(text,mine){
+ if(!mine&&requiresAssignment(text))throw new Problem(claimFirst,409);
+ if(testsOnly(text))return;
+ const source=/\b[\w./-]{1,160}\.(?:go|py|[jt]sx?|java|rs)\b/gi;
+ const newTests=/\bnew\s+(?:test\s+)?file\s*:?\s*[\x60"']?([\w./-]+\.(?:go|py|[jt]sx?|java|rs))\b/gi;
+ if([...text.matchAll(newTests)].some(m=>testFile(m[1]))&&[...text.matchAll(source)].some(m=>!testFile(m[0])))
+  throw new Problem('This issue requests an implementation and a separate test file. PatchHarbor edits one file per draft. Choose a single-file issue or a test-only task.',422);
+}
 async function inspectIssue(x,token,account){
  const root='/repos/'+x.repo;
  const repo=await git(root,token);
@@ -574,6 +598,7 @@ async function inspectIssue(x,token,account){
  check(!issue.pull_request&&issue.state==='open'&&!issue.locked&&(mine||!issue.assignees?.length)&&issue.number===x.number&&!issue.labels?.some(l=>/duplicate|wontfix|covered.by.pr|claim conflict/i.test(l.name)||!mine&&/claimed|in progress/i.test(l.name)),'Choose an open issue that is unassigned or assigned only to you, without conflicting work.',409);
  const text=issue.title+'\n'+(issue.body||'');
  validateIssue(text);
+ checkScope(text,mine);
  check(!(/Unit file:/i.test(text)&&/comment .lease. to take/i.test(text)),'This task requires claiming a research assignment and checking evidence. Choose a code bug or documentation correction instead.',422);
  const targets=[...text.matchAll(/^\s*(?:[-*]\s*)?target branch:\s*[`]?([\w./-]+)[`]?(?=\s|,|$)/gim)];
  check(targets.length<=1,'Ambiguous target branch. Check project guidelines.',422);
@@ -586,20 +611,30 @@ async function inspectIssue(x,token,account){
 async function readFileAt(root,sha,path,token,max){
  const data=await git(root+'/contents/'+path+'?ref='+sha,token);
  check(data.type==='file'&&data.encoding==='base64'&&data.size<=max&&validSha(data.sha),'Choose a smaller text file.');
- const content=dec.decode(unpack(data.content.replace(/\s/g,'')));
+ let content;
+ try{content=dec.decode(unpack(data.content.replace(/\s/g,'')))}
+ catch{throw new Problem('Cannot read '+path+' as UTF-8 text. Choose another issue or file.',422)}
  check(enc.encode(content).length===data.size,'Incomplete file.');
  return {path,content,sha:data.sha};
 }
-function rankFile(path,text){
- const name=path.split('/').at(-1).toLowerCase(),s=text.toLowerCase();
+// Tokenize once per issue. Sorting a large tree must not tokenize the
+// entire issue twice for every comparison.
+function fileRanker(text){
+ const s=text.toLowerCase();
  const words=new Set(s.match(/[a-z0-9]{3,}/g));
- let n=s.includes(name)?70:0;
- const position=s.indexOf(path.toLowerCase());
- if(position>=0)n+=150+60/(1+position/500);
- if(/^(tests?\/|.*\/tests?\/)/i.test(path)&&!/^test/i.test(s))n-=8;
- if(/readme|documentation|docs|typo/.test(s)&&/\.md$/i.test(path))n+=10;
- if(/test/.test(s)&&/test/.test(path))n+=4;
- return n+path.toLowerCase().split(/[\W_]+/).filter(w=>words.has(w)).length*6;
+ const docs=/readme|documentation|docs|typo/.test(s),tests=/test/.test(s);
+ const scores=new Map();
+ return path=>{
+  if(scores.has(path))return scores.get(path);
+  const lower=path.toLowerCase(),position=s.indexOf(lower);
+  let n=s.includes(lower.split('/').at(-1))?70:0;
+  if(position>=0)n+=150+60/(1+position/500);
+  if(/^(tests?\/|.*\/tests?\/)/i.test(path)&&!/^test/i.test(s))n-=8;
+  if(docs&&/\.md$/i.test(path))n+=10;
+  if(tests&&/test/.test(path))n+=4;
+  n+=lower.split(/[\W_]+/).filter(w=>words.has(w)).length*6;
+  scores.set(path,n);return n;
+ };
 }
 // A test-only request can mention the production file many times. Treat
 // such references as read-only, including on old proposals at submission.
@@ -641,8 +676,7 @@ async function context(x,token,checked,account){
   validateRules(policy.content,f.path);
   rules.set(f.path,policy);
   const prose=policy.content.replace(/\s+/g,' ');
-  if(!base.mine&&/\/take\b/i.test(prose)&&/\b(?:wait (?:until|for)|only once|before (?:you )?(?:open|start)).{0,55}assign/i.test(prose))
-   throw new Problem('This project requires assignment first. Check for linked PRs, then comment /take on GitHub and wait until assigned to you. Reopen the issue here afterwards. Nothing was posted.',409);
+  if(!base.mine&&requiresAssignment(prose))throw new Problem(claimFirst,409);
   if(!base.mine&&/\b(?:comment (?:on (?:the |this )?issue )?(?:to claim|before (?:starting|working))|to take an issue,? comment|claim (?:it|the issue) first|comment when you pick)\b/i.test(prose))claimNotice=true;
  }
  for(const f of policies)await readRules(f);
@@ -665,23 +699,24 @@ async function context(x,token,checked,account){
    !tree.tree.some(f=>f.path.toLowerCase()===target.toLowerCase()),
    'The requested file needs a verified test directory and an unused path.',422);
  }
- const named=f=>text.toLowerCase().includes(f.path.toLowerCase())||text.toLowerCase().includes(f.path.split('/').at(-1).toLowerCase())||(x.auto&&/^README\.md$/i.test(f.path)&&/\breadme\b/i.test(text));
+ const rank=fileRanker(text),lowerText=text.toLowerCase();
+ const named=f=>lowerText.includes(f.path.split('/').at(-1).toLowerCase())||(x.auto&&/^README\.md$/i.test(f.path)&&/\breadme\b/i.test(text));
  let list=entries.filter(f=>(basic?docPath(f.path)&&(x.path||named(f)):allowedPath(f.path))&&f.size>0&&f.size<=(basic?16000:96000)&&(!x.path||create||x.path===f.path))
-   .sort((a,b)=>rankFile(b.path,text)-rankFile(a.path,text)||a.path.length-b.path.length);
+   .sort((a,b)=>rank(b.path)-rank(a.path)||a.path.length-b.path.length);
  // Avoid unrelated files when the report already names exact targets.
  // Keep a directly referenced helper module for data shape and types.
  if(!basic&&(!x.path||create)){
   // Do not use project policies as generic filler for a code issue.
   const isReadme=f=>/(^|\/)README\.md$/i.test(f.path)&&/\b(?:readme|typos?|spelling|documentation|docs)\b/i.test(text);
   list=list.filter(f=>!rules.has(f.path)||named(f)||isReadme(f));
-  const direct=list.filter(f=>text.toLowerCase().includes(f.path.toLowerCase())&&f.path.includes('/'));
+  const direct=list.filter(f=>lowerText.includes(f.path.toLowerCase())&&f.path.includes('/'));
   if(direct.length){
    const identifiers=new Set(text.toLowerCase().match(/[a-z_][\w-]{3,}/g)||[]);
    const helpers=list.filter(f=>!direct.includes(f)&&!docPath(f.path)&&!/^tests?\//.test(f.path)&&
     identifiers.has(f.path.split('/').at(-1).split('.')[0].toLowerCase())&&f.size<=16000);
    list=[...direct,...helpers.slice(0,1)];
   }else if(list.some(named))list=list.filter(f=>named(f)||isReadme(f));
-  else if(list.some(f=>rankFile(f.path,text)>0))list=list.filter(f=>rankFile(f.path,text)>0);
+  else if(list.some(f=>rank(f.path)>0))list=list.filter(f=>rank(f.path)>0);
  }
  if(testTask){
   if(create){
@@ -743,9 +778,17 @@ function focusLine(path,content,text){
  }
  if(pos<0){
   const words=new Set(text.toLowerCase().match(/[a-z_]{5,}/g)||[]);
+  // Repeated UI labels can outscore a bug in the code. Give literal
+  // extensions and identifiers in the report more weight than prose.
+  const literals=new Set([...text.matchAll(/\x60([.\w-]{3,48})\x60/g)].map(m=>m[1].toLowerCase()));
   let score=0,offset=0;
   for(const line of content.split('\n')){
-   const points=(line.toLowerCase().match(/[a-z_]{5,}/g)||[]).filter(w=>words.has(w)).length;
+   const lower=line.toLowerCase();
+   let points=new Set((lower.match(/[a-z_]{5,}/g)||[]).filter(w=>words.has(w))).size;
+   if(literals.size){
+    const matches=new Set((lower.match(/\.?[\w-]+/g)||[]).filter(w=>literals.has(w)));
+    points+=matches.size*4;
+   }
    if(points>score){pos=offset;score=points}
    offset+=line.length+1;
   }
@@ -1153,7 +1196,8 @@ async function prepareProposal(env,u,x,mode,auto,reader=null,beforeAI=null){
  if(auto){
   // Do not draft unsolicited contributions without an invitation (unless it is the user's own repo).
   check(repo.owner?.id&&('gh:'+repo.owner.id===u.account||issue.labels?.some(l=>/^(good first issue|help wanted)$/i.test(l.name))), 'No clear invitation to contribute.',422);
-  check(mode==='basic'||files.some(f=>rankFile(f.path,text)>=12),'No relevant source file could be identified.',422);
+  const rank=fileRanker(text);
+  check(mode==='basic'||files.some(f=>rank(f.path)>=12),'No relevant source file could be identified.',422);
  }
  let edit;
  if(mode==='basic')edit=auto?autoBasicEdit(files,text):basicEdit(files,text);
@@ -1163,8 +1207,13 @@ async function prepareProposal(env,u,x,mode,auto,reader=null,beforeAI=null){
  }
  const notes=[];
  if(claimNotice)notes.push('Check the project’s issue claim instructions before submitting. No comment was posted.');
- if(!testsOnly(text)&&files.some(f=>f.path!==edit.path&&/^tests?\//.test(f.path)&&text.includes(f.path)))
-  notes.push('This draft changes one file only. The separate test file mentioned in the issue is unchanged.');
+ if(mode==='ai'){
+  // A summary is model output, never a test result or proof of work
+  // outside the one reviewed diff.
+  if(/\b(?:tests? (?:pass(?:ed)?|added|ran|succeeded)|(?:ran|added|wrote|updated|passed|executed) (?:the |a |all |new |unit |regression )*tests?\b)/i.test(edit.summary))
+   edit.summary='Review the diff in '+edit.path+' and verify it against the issue.';
+  notes.push('Only '+edit.path+' changes. PatchHarbor did not run tests.');
+ }
  if(notes.length)edit.summary=[...notes,edit.summary].join(' ');
  const id=random(),branch='patchharbor/issue-'+x.number+'-'+id.slice(0,9).toLowerCase();
  const title='Fix #'+x.number+' · '+issue.title.replace(/[@\r\n]/g,' ').slice(0,115);
@@ -1237,8 +1286,15 @@ async function autoScan(env,u,x){
  });
  if(!only){
   const invitation=slot%2?'help wanted':'good first issue';
-  sources.push(()=>query(filters+' label:"'+invitation+'" '+term),
-   ()=>query(filters+' label:"'+(invitation==='help wanted'?'good first issue':'help wanted')+'" '+(x.mode==='basic'||aiAttempted?'typo in:title':terms[(slot+1)%terms.length])));
+  const other=invitation==='help wanted'?'good first issue':'help wanted';
+  // Prefer work that fits one small edit. Keep the rotating general
+  // search, and reserve a documentation search even if AI was tried last.
+  const focus=['"one line" in:body','"single file" in:body','"off-by-one" in:body','"one file" in:body'];
+  let triedTypos=false;
+  const typos=label=>{triedTypos=true;return query(filters+' label:"'+label+'" typo in:title')};
+  sources.push(()=>x.mode==='ai'&&!aiAttempted?query(filters+' label:"'+invitation+'" '+focus[slot%focus.length]):query(filters+' label:"'+invitation+'" '+term),
+   ()=>x.mode==='basic'||aiAttempted?typos(other):query(filters+' label:"'+other+'" '+term),
+   ()=>x.mode==='ai'&&!triedTypos?typos(invitation):[]);
  }
  const seen=new Set(),skips={rules:0,duplicate:0,mode:0,files:0,model:0};
  let checked=0,aiAttempted=false;
@@ -1258,8 +1314,9 @@ async function autoScan(env,u,x){
  // requests. Preserve direct access and existing-fork priority across sources.
  function score(i){
   const s=(i.title+'\n'+(i.body||'')).slice(0,5000);
-  const path=/\b[\w./-]+\.(md|rst|txt|py|jsx?|tsx?|go|rs|java|css|html)\b/i.test(s);
-  return (path?6:0)+(/\b(typos?|spelling|replace)\b/i.test(s)?3:0)+
+  const paths=new Set(s.match(/\b[\w.-]{1,100}\.(?:md|rst|txt|py|jsx?|tsx?|go|rs|java|css|html)\b/gi)||[]);
+  const simple=paths.size===1&&s.length<=2000;
+  return (simple?10:paths.size?6:0)+(/\b(typos?|spelling|replace)\b/i.test(s)?3:0)+
    (/\b(?:expected|actual|reproduce|instead)\b/i.test(s)?2:0)-(s.length>4000?4:0);
  }
  for(const source of sources){
@@ -1274,7 +1331,7 @@ async function autoScan(env,u,x){
   seen.add(k);
   const text=String(issue.title||'')+'\n'+String(issue.body||'');
   let mode='basic';
-  try{validateIssue(text)}catch{skips.rules++;continue}
+  try{validateIssue(text);checkScope(text,false)}catch{skips.rules++;continue}
   const namedDoc=/\.(md|rst|txt)\b|\breadme\b/i.test(text);
   let explicit=false;try{basicPair(text);explicit=true}catch{}
   if(!namedDoc||(!explicit&&!/\b(typos?|spelling|misspell(?:ed|ing)?)\b/i.test(text))){
@@ -1295,7 +1352,9 @@ async function autoScan(env,u,x){
    });
    return report('ready',p.id);
   }catch(e){
-   if(!(e instanceof Problem)||[401,403,429].includes(e.status)||e.status>=500)throw e;
+   // An interrupted model response exhausts the free AI attempt for this
+   // scan. Basic Free can still run. Never retry a denied or limited grant.
+   if(!(e instanceof Problem)||[401,403,429].includes(e.status)||(e.status>=500&&!(e instanceof RetryModel)))throw e;
    if(mode==='ai'&&aiAttempted)skips.model++;
    else if(/restriction|claim|assignment|sensitive|invitation|workflow/i.test(e.message))skips.rules++;
    else skips.files++;

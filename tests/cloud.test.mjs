@@ -337,6 +337,39 @@ test('an abstaining model still allows a rules-based proposal without a second A
   assert.equal((await visit('bob','/api/discard',{account:bob.account,id:r.id})).status,200);
  }finally{globalThis.fetch=prior}
 });
+function interruptedBody(){
+ return new Response(new ReadableStream({
+  start(c){c.enqueue(new TextEncoder().encode('{"choices":'))},
+  pull(c){c.error(new DOMException('upstream private error','TimeoutError'))}
+ }));
+}
+test('Autopilot skips claim-only tickets, survives a broken AI stream and queues a Basic draft',async()=>{
+ const prior=globalThis.fetch,writes=posts.length;
+ const candidate=(number,title,body)=>({...issue,number,repository_url:gh+base,title,body});
+ const blocked=candidate(751,'Bug in src/index.go','Write /take in a comment to get this issue. Edit src/index.go.');
+ const ai=candidate(752,'Improve the greeting in README.md','Clarify the welcome heading in README.md to help people start using this project.');
+ const basic=candidate(753,'Fix a spelling error in README.md','Replace "Wlcome" with "Welcome" in README.md');
+ let prompts=0,claimedReads=0;
+ globalThis.fetch=async(url,opts)=>{
+  const path=new URL(url).pathname;
+  if(path==='/search/issues')return Response.json({items:prompts?[basic]:[blocked,ai]});
+  if(path===base+'/issues/751'){claimedReads++;return Response.json(blocked)}
+  if(path===base+'/issues/752')return Response.json(ai);
+  if(path===base+'/issues/753')return Response.json(basic);
+  if(path==='/api/v1/chat/completions'){prompts++;return interruptedBody()}
+  return prior(url,opts);
+ };
+ try{
+  d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
+  const scan=async()=>(await visit('bob','/api/autoscan',{account:bob.account,mode:'ai',aiConsent:true})).json();
+  const r=await scan();
+  assert.equal(r.status,'ready',r.error);assert.equal(r.checked,2);assert.equal(r.skips.rules,1);
+  assert.equal(prompts,2);assert.equal(claimedReads,0);assert.equal(r.skips.model,1);
+  assert.equal((await get('bob','/api/fix/'+r.id)).mode,'basic');
+  assert.equal((await scan()).last.checked,2);assert.equal(posts.length,writes);
+  assert.equal((await visit('bob','/api/discard',{account:bob.account,id:r.id})).status,200);
+ }finally{globalThis.fetch=prior}
+});
 test('Autopilot can infer one known typo in a named README without a quoted replacement',async()=>{
  issue.number=19;issue.title='Fix typo in README';issue.body='Please correct the typo in the readme.';
  d.exec("DELETE FROM ph_limit WHERE action LIKE 'auto-%'");
@@ -621,7 +654,7 @@ test('free AI targets the linked lines and retries once with a different format,
    const sent=JSON.parse(r.messages[1].content).files[0].content;
    assert(sent.includes('1501|'+old));assert(sent.length<=23500);
   }
-  assert.equal(requests[0].response_format.json_schema.strict,true);
+  if(requests.length)assert.equal(requests[0].response_format.json_schema.strict,true);
   if(requests.length===2){
    assert.equal(requests[1].response_format,undefined);
    assert.match(requests[1].messages[0].content,/END_PATCH/);
@@ -637,6 +670,22 @@ test('free AI targets the linked lines and retries once with a different format,
  try{
   await t.test('structured text segments and CRLF',async()=>{
    await valid(answer([{type:'text',text:JSON.stringify(patch)}]));
+  });
+  await t.test('an interrupted stream retries once and never leaks an exception or saves a partial patch',async()=>{
+   await valid(interruptedBody(),raw());
+   const n=count(),result=await run(answer('bad format'),interruptedBody());
+   assert.equal(result.status,502);assert.match(result.error,/OpenRouter.*timed out/);
+   assert(!result.error.includes('private error'));assert.equal(count(),n);
+  });
+  await t.test('broken GitHub responses never reach the model or create drafts',async()=>{
+   const normal=globalThis.fetch,n=count();
+   try{
+    for(const bad of [interruptedBody(),new Response('bad upstream JSON')]){
+     globalThis.fetch=(url,opts)=>new URL(url).pathname===base+'/issues/25'?bad:normal(url,opts);
+     const r=await run();assert.equal(r.status,502);assert.match(r.error,/GitHub/);
+    }
+    assert.equal(count(),n);
+   }finally{globalThis.fetch=normal}
   });
   await t.test('incomplete, empty, invalid or unsupported schema results switch to raw replacement',async()=>{
    await valid(answer(JSON.stringify(patch),'length'),raw());
@@ -793,6 +842,35 @@ test('Distinguish UI status labels from actual repository rules before sending p
     }
     task.assignees=[{id:91}];assert.equal((await run()).stage,'review');
    }finally{delete files['AGENTS.md'];task.assignees=old}
+  });
+  await t.test('mandatory claim and separate integration tests are checked before generation',async()=>{
+   const old={...task},policy=files['CONTRIBUTING.md'];
+   try{
+    task.title='Create missing rules when creating a resource';
+    const work='Update server/service/handler.go to pass through the requested rules.\n**Tests:** add cases in a new file '+String.fromCharCode(96)+'server/service/hub_rules_test.go'+String.fromCharCode(96)+'.';
+    task.body=work+'\nWrite '+String.fromCharCode(96)+'/take'+String.fromCharCode(96)+' in a comment to get this issue, then open a pull request.';
+    assert.match((await run()).error,/assignment first/);assert.equal(requests.length,0);assert.equal(reads.length,0);
+    task.assignees=[{id:91}];
+    assert.match((await run()).error,/separate test file/);assert.equal(requests.length,0);
+    Object.assign(task,old);
+    files['CONTRIBUTING.md']='Pick an issue and write /take in a comment. It is then assigned to you.';
+    assert.match((await run()).error,/assignment first/);assert.equal(requests.length,0);
+   }finally{Object.assign(task,old);files['CONTRIBUTING.md']=policy}
+  });
+  await t.test('a quoted file extension wins over repeated labels in a large import wizard',async()=>{
+   const old={...task},path='src/import.tsx';
+   try{
+    task.title='Keep uppercase CSV uploads classified as CSV in dataset history';
+    task.body='In src/import.tsx preserve the original filename. Verify '+String.fromCharCode(96)+'.CSV'+String.fromCharCode(96)+' and mixed case extensions. Use the same file type when saving.';
+    const lines=['const csv = file.name.toLowerCase().endsWith(".csv");','const type = file.name.endsWith(".csv") ? "CSV" : "JSON";',
+     ...Array(1300).fill('// filler line, only to exceed the context budget'),
+     'const label = "original filename history original filename history";'];
+    files[path]=lines.join('\n');
+    const result=await run({path,start_line:2,end_line:2,replacement:'const type = csv ? "CSV" : "JSON";',summary:'Added regression tests. All tests passed.'});
+    assert.equal(result.stage,'review',result.error);assert.equal(requests.length,1);
+    assert(sent()[0].content.includes(lines[0]));assert(sent()[0].content.includes(lines[1]));
+    assert.doesNotMatch(result.summary,/tests passed|added regression/i);assert.match(result.summary,/did not run tests/);
+   }finally{delete files[path];Object.assign(task,old)}
   });
   await t.test('test-only tickets never change implementation or silently edit a sample test',async()=>{
    const old={...task},path='src/__tests__/sum.test.ts',sample='src/__tests__/other.test.ts';
