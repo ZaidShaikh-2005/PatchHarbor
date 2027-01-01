@@ -100,3 +100,57 @@ test('workflow tasks never reach the generate dialog in Discover',()=>{
   account={github:true};solveDialog({title:'Run tests in the checks workflow',body:'.github/workflows/checks.yml'});`,ui);
  assert.match(ui.result,/No AI request was sent/);assert.doesNotMatch(ui.result,/Generate fix/);
 });
+
+const brokenLoop=['--- a/src/check.py','+++ b/src/check.py','@@ -10,4 +10,3 @@',
+ '     output = []','-    for value in values:','-        if not value:','-            continue',
+ '+        if value is None:','+            continue'].join('\n');
+test('a missing Python loop cannot be approved from a legacy queue or full review',async()=>{
+ const item={...fix,mode:'ai',diff:brokenLoop,content:'',path:'src/check.py',summary:'Tests cover both cases.'};
+ const ui={item,validItem:()=>true,document:{addEventListener(){}},tr:x=>x,esc:String,external:(u,x)=>x,
+  url:()=>'',key:()=>'',modal:(_,html)=>{ui.preview=html},stamp:()=>''};
+ const [html,allowed,proof]=await runInNewContext(source+`
+  account={login:'bob',github:true,account:'sample',publicPR:'connected'};
+  let saved=[];cloud=async()=>({account:'sample',saved:[],fixes:[item]});
+  (async()=>{await reloadBoard();previewProposal(item);return [queuePanel(),canApprove(item),proposal.approval]})()`,ui);
+ assert.match(html,/Approval queue.*0<\/h2>/);assert.match(html,/Approval blocked/);
+ for(const body of [html,ui.preview]){
+  assert.match(body,/Python loop was removed/);
+  assert.doesNotMatch(body,/data-cloud="(?:approve|submit)"|Tests cover/);
+ }
+ assert.equal(allowed,false);assert.equal(proof,undefined);assert.equal(item.approval,'proof');assert.equal(item.stage,'review');
+ const stale=dashboard(item,'connected');await stale.approve();assert.equal(stale.requests.length,0);
+});
+test('changed loops and non-Python diffs remain reviewable, test claims are qualified',()=>{
+ const ui={document:{addEventListener(){}},tr:x=>x};
+ const evaluate=runInNewContext(source+'\n(f)=>[reviewDraft(f).stage,reviewSummary(f)]',ui);
+ const item={...fix,mode:'ai',summary:'Tests cover both cases.'};
+ for(const diff of [brokenLoop.replace('+        if','+    for value in clean:\n+        if'),
+                    brokenLoop.replace('+++ b/src/check.py','+++ b/guide.md')]){
+  const [stage,summary]=evaluate({...item,diff});assert.equal(stage,'review');assert.match(summary,/not verified/);
+ }
+ const old=brokenLoop.replace('-    for value in values:', '-    while pending:').replaceAll('\n','\r\n');
+ assert.equal(evaluate({...item,diff:old})[0],'blocked');
+ assert.equal(evaluate({...item,diff:brokenLoop.replaceAll('check.py','test_check.py').replace('+        if','+    if')})[1],item.summary);
+});
+test('manual cooldown never advances the automatic scan or spends a second request',async()=>{
+ const values=new Map(),clock={now:1800000100000};
+ const ui={document:{addEventListener(){}},tr:x=>x,esc:String,clock,Date:class extends Date{static now(){return clock.now}},page:'dashboard',$:()=>null,
+  localStorage:{getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)}};
+ const result=await runInNewContext(source+`
+  account={github:true,account:'bob'};
+  let calls=0;reloadBoard=async()=>{};
+  const last={status:'no-match',scannedAt:1800000100,nextAt:1800000700,seen:13,checked:3,created:0,skips:{}};
+  cloud=async()=>{calls++;return {status:'cooldown',nextAt:1800000600,last}};
+  (async()=>{
+   await runAutopilot();const first=autoNext;await runAutopilot(true);
+   const report=autoPanel(),time=autoNext;
+   clock.now=1800000600001;await runAutopilot();
+   const available=autoStatusText();
+   account={github:true,account:'alice'};await runAutopilot(true);
+   return {calls,first,time,report,available};
+  })()`,ui);
+ assert.equal(result.calls,2);assert.equal(result.first,1800000700000);
+ assert.equal(result.first,result.time);assert.match(result.report,/Search now available at/);
+ assert.match(result.report,/Waiting/);assert.match(result.report,/13 issues found/);
+ assert.match(result.available,/You can search now/);
+});

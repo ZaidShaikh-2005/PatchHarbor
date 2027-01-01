@@ -298,6 +298,7 @@ test('Autopilot keeps looking after a blocked file and reports real work separat
   assert.equal(r.checked,2);assert.equal(r.seen,2);assert.equal(r.skips.rules,1);
   assert.equal(r.nextAt-r.scannedAt,600);assert.equal(r.aiAttempted,true);
   const wait=await scan();assert.equal(wait.status,'cooldown');assert(!wait.scannedAt);assert(wait.nextAt>r.scannedAt);
+  assert.equal(r.manualAt,wait.nextAt);assert.equal(wait.last.nextAt,r.nextAt);
   assert.equal(wait.last.scannedAt,r.scannedAt);assert.equal(wait.last.checked,2);assert(!wait.last.id);
   assert.match(wait.error,/No new scan.*2 issues found, 2 checked, 1 queued/);
   const other=await get('basic','/api/me');
@@ -843,6 +844,39 @@ test('Distinguish UI status labels from actual repository rules before sending p
    const r=await run();
    assert.match(r.error,/GitHub Actions workflow/);
    assert.equal(requests.length,0);assert.equal(reads.length,0);
+  });
+  await t.test('retry a lost Python loop before saving and accept an edit that keeps the loop',async()=>{
+   const old={...task},path='src/check.py';
+   const line='    for item in items:',body='        if item is None:\n            continue';
+   try{
+    task.title='Avoid invalid items in src/check.py';
+    task.body='Check the default value in src/check.py and keep processing other values when it is missing.';
+    files[path]=['def process(items):','    output = []',line,'        if not item:','            continue','        output.append(item)','    return output',''].join('\n');
+    const patch={path,start_line:3,end_line:5,replacement:body,summary:'Handle a missing item.'};
+    const broken=await run(patch);
+    assert.match(broken.error,/Python loop was removed/);assert.equal(requests.length,2);
+    assert.match(requests[1].messages[0].content,/Keep the loop/);
+    const fixed=await run({...patch,replacement:line+'\n'+body});
+    assert.equal(fixed.stage,'review',fixed.error);assert.equal(requests.length,1);
+    assert(fixed.content.includes(line+'\n'+body));
+   }finally{delete files[path];Object.assign(task,old)}
+  });
+  await t.test('a saved draft missing its loop loses approval without edits or provider writes',async()=>{
+   const id='p'.repeat(43),path='src/check.py';
+   const snapshot=JSON.stringify({mode:'ai',path,repo:'alice/demo',login:'bob',approval:'abc',
+    diff:'--- a/src/check.py\n+++ b/src/check.py\n@@ -2,2 +2,1 @@\n-    while running:\n         continue'});
+   d.prepare("INSERT INTO ph_fix(id,account,ticket,stage,data,created) VALUES (?,?,?,?,?,unixepoch())").run(id,'gh:91','alice/demo#555','review',snapshot);
+   try{
+    const card=(await get('bob','/api/dashboard')).fixes.find(f=>f.id===id);
+    const detail=await get('bob','/api/fix/'+id);
+    for(const f of [card,detail]){
+     assert.equal(f.stage,'blocked');assert(!f.approval);assert.match(f.summary,/Python loop/);
+    }
+    const response=await visit('bob','/api/submit',{id,account:bob.account,approval:'abc',confirm:true});
+    assert.equal(response.status,409);assert.match((await response.json()).error,/Python loop/);
+    assert.equal(d.prepare('SELECT data FROM ph_fix WHERE id=?').get(id).data,snapshot);
+    assert.equal(posts.length,writes);
+   }finally{d.prepare('DELETE FROM ph_fix WHERE id=?').run(id)}
   });
   await t.test('old production-only patches for test requests cannot be approved',async()=>{
    const id='s'.repeat(43);
