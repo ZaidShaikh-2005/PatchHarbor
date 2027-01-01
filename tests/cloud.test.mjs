@@ -872,6 +872,53 @@ test('Distinguish UI status labels from actual repository rules before sending p
     assert.doesNotMatch(result.summary,/tests passed|added regression/i);assert.match(result.summary,/did not run tests/);
    }finally{delete files[path];Object.assign(task,old)}
   });
+  await t.test('do not edit a loosely related helper when explicit implementation paths are too large',async()=>{
+   const old={...task},path='src/large.py';
+   try{
+    task.title='Fix formatting of the report output';
+    task.body='See '+String.fromCharCode(96)+path+String.fromCharCode(96)+' to correct the report.';
+    files[path]='a'.repeat(97000);
+    assert.match((await run()).error,/named source files/);
+    assert.equal(requests.length,0);
+   }finally{delete files[path];Object.assign(task,old)}
+  });
+  await t.test('reuse a normalized flag only in its matching conditional and reject the wrong edit',async()=>{
+   const old={...task},path='src/import.tsx';
+   try{
+    task.title='Mixed-case upload extension handling';
+    task.body='Update src/import.tsx to also accept .PDF file names in the save step.';
+    files[path]=['function upload(item) {','  const isPdf = item.name.toLowerCase().endsWith(".pdf");','  if (!isPdf) {','    showError();','    return;','  }','  save(',
+      '    item.name.endsWith(".pdf") ? "PDF" : "unknown",','    item.name','  );','}'].join('\n');
+    const patch={path,start_line:8,end_line:8,replacement:'    isPdf ? "PDF" : "unknown",',summary:'Reuse the normalized extension.'};
+    const wrong=await run({...patch,replacement:'    isPdf ? "unknown" : "PDF",'});
+    assert.match(wrong.error,/normalized extension/);assert.equal(requests.length,2);
+    const good=await run(patch);
+    assert.match(requests[0].messages[0].content,/isPdf boolean.*line 8/);
+    assert.equal(good.stage,'review',good.error);
+    assert.equal(good.content,files[path].replace('item.name.endsWith(".pdf")','isPdf'));
+    task.body='Acceptance: a reproducible testing note plus an optional focused change in src/import.tsx';
+    assert.match((await run(patch)).error,/manual testing/);assert.equal(requests.length,0);
+   }finally{delete files[path];Object.assign(task,old)}
+  });
+  await t.test('old duplicated calls and copied blocks cannot be approved, and saved rows stay untouched',async()=>{
+   const id='j'.repeat(43);
+   for(const [path,change] of [['src/export.py','+    out.append(" ")\n     out.append(" ")'],
+      ['src/wizard.tsx','+  setBusy(true);\n+  setError(null);\n+  try {\n+    decode();\n \n   setBusy(true);\n   setError(null);']]){
+    const diff='--- a/'+path+'\n+++ b/'+path+'\n@@ -8,3 +8,4 @@\n'+change;
+    const data=JSON.stringify({mode:'ai',path,repo:'alice/demo',login:'bob',approval:'abc',diff});
+    d.prepare("INSERT INTO ph_fix(id,account,ticket,stage,data,created) VALUES (?,?,?,?,?,unixepoch())").run(id,'gh:91','alice/demo#922','review',data);
+    try{
+     const card=(await get('bob','/api/dashboard')).fixes.find(f=>f.id===id);
+     for(const view of [card,await get('bob','/api/fix/'+id)]){
+      assert.equal(view.stage,'blocked');assert(!view.approval);assert.match(view.summary,/repeats code/);
+     }
+     const res=await visit('bob','/api/submit',{id,account:bob.account,approval:'abc',confirm:true});
+     assert.equal(res.status,409);assert.match((await res.json()).error,/repeats code/);
+     assert.equal(d.prepare('SELECT data FROM ph_fix WHERE id=?').get(id).data,data);
+     assert.equal(posts.length,writes);
+    }finally{d.prepare('DELETE FROM ph_fix WHERE id=?').run(id)}
+   }
+  });
   await t.test('test-only tickets never change implementation or silently edit a sample test',async()=>{
    const old={...task},path='src/__tests__/sum.test.ts',sample='src/__tests__/other.test.ts';
    const code='import { it, expect } from "vitest";\nimport { sum } from "../sum.js";\nit("adds", () => expect(sum(1, 2)).toBe(3));';

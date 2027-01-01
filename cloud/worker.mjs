@@ -402,6 +402,13 @@ async function enrichQueue(env,u,fixes,refreshIssues=false){
    if(live?.number===f.number&&live.state==='closed'){
     f.stage='closed';delete f.approval;
     f.summary='This GitHub issue has closed. The draft is kept for reference only.';
+   }else if(live?.number===f.number&&live.state==='open'){
+    const mine=live.assignees?.length===1&&live.assignees[0]?.id===reader.viewer.id;
+    try{checkScope(live.title+'\n'+(live.body||''),mine)}
+    catch(e){
+     if(!(e instanceof Problem))throw e;
+     f.stage='blocked';delete f.approval;f.summary=e.message;
+    }
    }
   }
  }));
@@ -583,6 +590,8 @@ const claimFirst='This project requires assignment first. Check for linked PRs, 
 // on the fresh issue before generation and before an approved submission.
 function checkScope(text,mine){
  if(!mine&&requiresAssignment(text))throw new Problem(claimFirst,409);
+ if(/\b(?:acceptance|deliverable)s?\s*:\s*(?:a\s+)?(?:reproducible\s+)?(?:manual\s+)?test(?:ing)? (?:report|note|evidence)\b/i.test(text))
+  throw new Problem('This issue requires evidence from manual testing. A code-only draft cannot satisfy it. Choose an implementation issue instead.',422);
  if(testsOnly(text))return;
  const source=/\b[\w./-]{1,160}\.(?:go|py|[jt]sx?|java|rs)\b/gi;
  const newTests=/\bnew\s+(?:test\s+)?file\s*:?\s*[\x60"']?([\w./-]+\.(?:go|py|[jt]sx?|java|rs))\b/gi;
@@ -710,6 +719,13 @@ async function context(x,token,checked,account){
   const isReadme=f=>/(^|\/)README\.md$/i.test(f.path)&&/\b(?:readme|typos?|spelling|documentation|docs)\b/i.test(text);
   list=list.filter(f=>!rules.has(f.path)||named(f)||isReadme(f));
   const direct=list.filter(f=>lowerText.includes(f.path.toLowerCase())&&f.path.includes('/'));
+  // Explicit implementation paths that are too large or excluded are
+  // not an invitation to patch an unrelated file with a similar name.
+  if(!testTask&&!direct.length){
+   const references=new Set([...text.matchAll(/\x60([\w.-]+(?:\/[\w.-]+)+\.(?:py|[jt]sx?|go|java|rs|css|html))\x60/gi)]
+    .map(m=>m[1]).filter(p=>!testFile(p)));
+   check(!references.size||!entries.some(f=>references.has(f.path)),'The named source files are outside the supported review size or path. Choose a smaller issue or specify the relevant source file.',422);
+  }
   if(direct.length){
    const identifiers=new Set(text.toLowerCase().match(/[a-z_][\w-]{3,}/g)||[]);
    const helpers=list.filter(f=>!direct.includes(f)&&!docPath(f.path)&&!/^tests?\//.test(f.path)&&
@@ -1109,10 +1125,32 @@ function lostPythonLoop(diff){
 }
 // These are static consistency checks, not execution of generated code.
 // Recheck old drafts on read and on submission without deleting their data.
+function repeatedStatements(lines){
+ // Only flag additions adjacent to an identical call, or a pair of calls
+ // copied into an insertion while the original pair remains in context.
+ let previous,addedPairs=new Set(),contextPairs=new Set();
+ for(const raw of lines){
+  if(raw.startsWith('@@')){previous=null;addedPairs.clear();contextPairs.clear();continue}
+  if(raw.startsWith('-')||!raw.trim())continue;
+  const line=raw.slice(1).trimEnd(),added=raw.startsWith('+');
+  if(!/^\s*[\w$.]+\([^;\n]*\);?$/.test(line)){previous=null;continue}
+  if(previous){
+   if(previous.line===line&&(added||previous.added))return true;
+   if(previous.added===added){
+    const key=previous.line+'\n'+line;
+    if((added?contextPairs:addedPairs).has(key))return true;
+    (added?addedPairs:contextPairs).add(key);
+   }
+  }
+  previous={line,added};
+ }
+ return false;
+}
 function draftProblem({path,diff,mode,content,title=''}){
  if(mode==='basic'||!diff||!path)return '';
  if(testsOnly(title)&&!testFile(path))return 'This issue requests tests only. Regenerate a test-only change before approval.';
  const lines=diff.split('\n').slice(2);
+ if(!docPath(path)&&repeatedStatements(lines))return 'The edit repeats code that is still present. Replace only the affected lines without copying the surrounding statements.';
  const added=lines.filter(l=>l.startsWith('+')).map(l=>l.slice(1)).join('\n');
  const removed=lines.filter(l=>l.startsWith('-')).map(l=>l.slice(1)).join('\n');
  if(path.endsWith('.py')){
@@ -1143,6 +1181,32 @@ function draftProblem({path,diff,mode,content,title=''}){
  }
  return '';
 }
+// For a case-insensitive extension bug, an existing normalized flag and
+// a single later inconsistent check provide a verifiable edit boundary.
+function extensionCheck(file,text){
+ if(!/\.[jt]sx?$/.test(file.path)||!/\b(?:case[ -]insensitive|upper[ -]?case|mixed[ -]case)\b/i.test(text))return;
+ const lines=file.content.split(/\r?\n/);
+ let match;
+ const visible=i=>file.ranges.some(r=>r.lo<=i&&i<r.hi);
+ for(let i=0;i<lines.length;i++){
+  if(!visible(i))continue;
+  const def=lines[i].match(/^([ \t]+)const (\w+) = (\w+(?:\.\w+)*)\.toLowerCase\(\)\.endsWith\((['"])(\.[a-z0-9]{1,12})\4\);?\s*$/);
+  if(!def||!text.toLowerCase().includes(def[5]))continue;
+  const [,indent,flag,receiver,quote,suffix]=def;
+  const check=receiver+'.endsWith('+quote+suffix+quote+')';
+  for(let j=i+1;j<Math.min(i+121,lines.length);j++){
+   const line=lines[j];
+   if(!line.trim())continue;
+   if(!line.startsWith(indent))break;
+   if(!visible(j)||!line.trimStart().startsWith(check)||!line.trimStart().slice(check.length).trimStart().startsWith('?'))continue;
+   if(match)return;
+   const replacement=line.replace(check,flag);
+   const expected=lines.map((s,n)=>n===j?replacement:s).join(file.content.includes('\r\n')?'\r\n':'\n');
+   match={line:j+1,flag,expected};
+  }
+ }
+ return match;
+}
 async function aiEdit(files,text,modelKey){
  // First request a constrained edit. On a format or routing failure, switch
  // protocols and focus on one file. Never retry denied access or rate limits.
@@ -1158,7 +1222,9 @@ async function aiEdit(files,text,modelKey){
   check(visible.length,'The selected line is too long. Choose a smaller source file.',422);
   const input={issue:text.slice(0,4500),files:visible.map(({path,numbered})=>({path,content:numbered}))};
   const linked=visible[0].multiple&&!plain;
+  const boundary=!testTask&&extensionCheck(visible[0],text);
   let guidance='';
+  if(boundary)guidance='Use the existing case-insensitive '+boundary.flag+' boolean in the ternary on line '+boundary.line+' of the FIRST file. Replace only this line, preserving indentation, punctuation and both result values. No new declarations.';
   if(linked&&visible[0].path.endsWith('.py'))guidance='For a CLI flag include a separate edit in the command handler using the option and a separate edit in the parser. Preserve original leading spaces on EVERY line. Avoid replacing a whole function. Insert near the existing output branch. Preserve the old default behavior and use only data keys defined in helper files. Keep the solution compact.';
   if(linked&&visible[0].path.endsWith('.html'))guidance='For a filter include the markup, filtering logic and event listener. Use the hidden property for conditional visibility without inline display:none. Check both enabled and disabled behavior.';
   if(testTask)guidance='This request is for unit tests only. Only the FIRST path may change. Use the public implementation and adjacent tests as read-only references. Cover the requested edge cases with concrete assertions. Never change production behavior, mock the subject, or skip tests. '+
@@ -1171,7 +1237,8 @@ async function aiEdit(files,text,modelKey){
     messages:[{role:'system',content:[editPrompt,format,guidance,feedback].filter(Boolean).join(' ')},{role:'user',content:JSON.stringify(input)}]
    }});
    const edit=readPatch(result,testTask?visible.slice(0,1):visible,plain);
-   const problem=testScopeProblem(text,edit.path,edit.diff)||draftProblem(edit);
+   const problem=testScopeProblem(text,edit.path,edit.diff)||draftProblem(edit)||
+    (boundary&&(edit.path!==visible[0].path||edit.content!==boundary.expected)?'Reuse the existing normalized extension check at the specified line. Leave all other lines untouched.':'');
    if(problem){
     feedback='Correct this issue with the previous draft. '+problem;
     throw new RetryModel(problem);
